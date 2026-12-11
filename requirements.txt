@@ -1,5 +1,5 @@
-streamlit
-openpyxl
-Pillow
-reportlab
-python-docx
+streamlit==1.41.1
+openpyxl==3.1.5
+Pillow==11.3.0
+reportlab==4.4.1
+python-docx==1.1.2

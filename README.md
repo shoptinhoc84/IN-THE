@@ -1,11 +1,12 @@
 # Web tạo thẻ học viên Nguyễn Trình – Streamlit
 
-## Deploy
+## Deploy lên Streamlit Community Cloud
 1. Giải nén ZIP.
-2. Upload toàn bộ nội dung thư mục này vào thư mục gốc của GitHub repository.
+2. Đưa toàn bộ file trong thư mục này vào thư mục gốc của GitHub repository.
 3. Mở https://share.streamlit.io/ và đăng nhập bằng GitHub.
-4. Chọn Create app, repository, branch `main`, main file `app.py`.
-5. Deploy.
+4. Chọn Create app, chọn repository, branch `main`, Main file path `app.py`.
+5. Trong Advanced settings, chọn Python 3.12 (khuyến nghị), rồi Deploy.
+6. Nếu app đã tạo bằng một phiên bản Python khác, muốn đổi Python version phải xóa app trên Streamlit Cloud và tạo lại app; chỉ commit `.python-version` không đổi được phiên bản Python.
 
 ## Đầu vào
 - Excel `.xlsx` (ưu tiên sheet CE, có cột Họ và tên).

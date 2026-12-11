@@ -118,12 +118,10 @@ def save_job_data(data):
 
 def register_font():
     regular_candidates = [
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-        '/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf',
     ]
     bold_candidates = [
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
-        '/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf',
     ]
     regular = next((p for p in regular_candidates if Path(p).exists()), None)
     bold = next((p for p in bold_candidates if Path(p).exists()), None)
@@ -141,79 +139,127 @@ def register_font():
 
 # Kích thước lấy theo bố cục thẻ mẫu CE K16 (A4, 2 cột x 4 hàng).
 # Mỗi thẻ: rộng 9,7 cm, cao 6,25 cm; đường viền cắt bao quanh.
-CARD_W_CM = 9.7
-CARD_H_CM = 6.25
-GAP_X_CM = 0.7
-GAP_Y_CM = 0.45
-LEFT_CM = 0.45
-TOP_CM = 0.4
+PAGE_W_CM = 21.59
+PAGE_H_CM = 27.94
+CARD_W_CM = 9.306
+CARD_H_CM = 5.816
+HEADER_H_CM = 1.228
+BODY_H_CM = 4.588
+PHOTO_W_CM = 3.055
+TEXT_W_CM = 6.251
+GAP_X_CM = 0.68
+GAP_Y_CM = 0.25
+LEFT_CM = 1.0
+TOP_CM = 1.0
+
+def prepare_photo(photo_path):
+    """Đưa ảnh về đúng ô ảnh mẫu CE K16, giữ tỷ lệ, không kéo méo/cắt mất đầu vai."""
+    im = Image.open(photo_path)
+    im = ImageOps.exif_transpose(im)
+    if im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info):
+        rgba = im.convert('RGBA')
+        white = Image.new('RGBA', rgba.size, (255, 255, 255, 255))
+        white.alpha_composite(rgba)
+        im = white.convert('RGB')
+    else:
+        im = im.convert('RGB')
+    target_w = max(1, int(PHOTO_W_CM * 180))
+    target_h = max(1, int(BODY_H_CM * 180))
+    fitted = ImageOps.contain(im, (target_w, target_h), method=Image.Resampling.LANCZOS)
+    canvas_img = Image.new('RGB', (target_w, target_h), 'white')
+    px = (target_w - fitted.width) // 2
+    py = (target_h - fitted.height) // 2
+    canvas_img.paste(fitted, (px, py))
+    bio = io.BytesIO()
+    canvas_img.save(bio, format='JPEG', quality=94)
+    bio.seek(0)
+    return bio
+
+
+def wrap_pdf_text(text, font_name, font_size, max_width):
+    words = str(text).split()
+    lines, current = [], ''
+    for word in words:
+        trial = word if not current else current + ' ' + word
+        if pdfmetrics.stringWidth(trial, font_name, font_size) <= max_width:
+            current = trial
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines or ['']
+
 
 def make_pdf(data, out):
     regular, bold = register_font()
-    W, H = A4
-    c = canvas.Canvas(str(out), pagesize=A4)
+    page_w, page_h = PAGE_W_CM*cm, PAGE_H_CM*cm
+    c = canvas.Canvas(str(out), pagesize=(page_w, page_h))
     cardw, cardh = CARD_W_CM*cm, CARD_H_CM*cm
     gapx, gapy = GAP_X_CM*cm, GAP_Y_CM*cm
     left, top = LEFT_CM*cm, TOP_CM*cm
+    photo_w = PHOTO_W_CM*cm
+    header_h = HEADER_H_CM*cm
+    body_h = BODY_H_CM*cm
+    students = data['students']
 
-    for idx, student in enumerate(data['students']):
+    for idx, student in enumerate(students):
         pos = idx % 8
         col, row = pos % 2, pos // 2
         x = left + col*(cardw+gapx)
-        y = H-top-cardh-row*(cardh+gapy)
+        y = page_h - top - cardh - row*(cardh+gapy)
 
-        # Khung thẻ, đường phân cách phần tiêu đề, đường chia ảnh/nội dung.
+        # Khung ngoài, đường ngang tiêu đề và đường dọc chia ảnh/nội dung.
         c.setStrokeColorRGB(0, 0, 0)
-        c.setLineWidth(0.75)
+        c.setLineWidth(0.65)
         c.rect(x, y, cardw, cardh)
-        header_h = 1.3*cm
         c.line(x, y+cardh-header_h, x+cardw, y+cardh-header_h)
-        photo_w = 3.2*cm
-        c.line(x+photo_w, y, x+photo_w, y+cardh-header_h)
+        c.line(x+photo_w, y, x+photo_w, y+body_h)
 
         c.setFillColorRGB(0, 0, 0)
-        c.setFont(regular, 9)
-        c.drawCentredString(x+cardw/2, y+cardh-0.43*cm, data['center'])
-        c.drawCentredString(x+cardw/2, y+cardh-0.91*cm, 'NGUYỄN TRÌNH')
+        c.setFont(regular, 10)
+        c.drawCentredString(x+cardw/2, y+cardh-0.48*cm, data['center'].strip())
+        c.drawCentredString(x+cardw/2, y+cardh-0.96*cm, 'NGUYỄN TRÌNH')
 
         photo_path = student.get('photo')
         if photo_path and Path(photo_path).exists():
             try:
-                im = Image.open(photo_path).convert('RGB')
-                im = ImageOps.fit(
-                    im,
-                    (int((photo_w-0.06*cm)*180), int((cardh-header_h-0.06*cm)*180)),
-                    method=Image.Resampling.LANCZOS
-                )
-                bio = io.BytesIO()
-                im.save(bio, format='JPEG', quality=94)
-                bio.seek(0)
+                photo_bio = prepare_photo(photo_path)
                 from reportlab.lib.utils import ImageReader
                 c.drawImage(
-                    ImageReader(bio), x+0.03*cm, y+0.03*cm,
-                    width=photo_w-0.06*cm, height=cardh-header_h-0.06*cm
+                    ImageReader(photo_bio),
+                    x+0.02*cm, y+0.02*cm,
+                    width=photo_w-0.04*cm, height=body_h-0.04*cm,
+                    preserveAspectRatio=True, anchor='c'
                 )
             except Exception as exc:
-                raise RuntimeError(f'Không đọc được ảnh của học viên {student["name"]}: {exc}')
+                raise RuntimeError(f'Không xử lý được ảnh của học viên {student["name"]}: {exc}')
 
-        tx = x+photo_w+0.12*cm
-        tw = cardw-photo_w-0.24*cm
-        mid = y+(cardh-header_h)/2
-        c.setFont(bold, 13)
-        c.drawCentredString(tx+tw/2, mid+0.72*cm, 'HỌC VIÊN TẬP LÁI XE')
-
+        tx = x+photo_w+0.10*cm
+        tw = cardw-photo_w-0.20*cm
+        center_x = tx+tw/2
         name = student['name'].strip().upper()
-        fs = 13
-        while pdfmetrics.stringWidth(name, bold, fs) > tw and fs > 8:
-            fs -= 0.5
-        c.setFont(bold, fs)
-        c.drawCentredString(tx+tw/2, mid+0.03*cm, name)
-
         class_text = 'TẬP LÁI XE HẠNG: ' + data['class_label'].strip().upper()
-        c.setFont(bold, 11.5)
-        c.drawCentredString(tx+tw/2, mid-0.72*cm, class_text)
 
-        if pos == 7 or idx == len(data['students'])-1:
+        font_size = 14
+        name_lines = wrap_pdf_text(name, bold, font_size, tw)
+        while len(name_lines) > 2 and font_size > 10:
+            font_size -= 0.5
+            name_lines = wrap_pdf_text(name, bold, font_size, tw)
+
+        blocks = [('HỌC VIÊN TẬP LÁI XE', 14, 0.62*cm)]
+        blocks.extend((line, font_size, 0) for line in name_lines)
+        blocks.append((class_text, 12, 0))
+        leading = 0.52*cm
+        total_h = (len(blocks)-1)*leading
+        baseline = y + (body_h + total_h)/2 - 0.10*cm
+
+        for line_idx, (line, size, _) in enumerate(blocks):
+            c.setFont(bold, size)
+            c.drawCentredString(center_x, baseline-line_idx*leading, line)
+
+        if pos == 7 or idx == len(students)-1:
             c.showPage()
     c.save()
 
@@ -272,12 +318,14 @@ def _set_run_font(run, name='Times New Roman', size=12, bold=False):
 def make_docx(data, out):
     doc = Document()
     sec = doc.sections[0]
-    sec.page_width = Cm(21)
-    sec.page_height = Cm(29.7)
-    sec.top_margin = Cm(0.4)
-    sec.bottom_margin = Cm(2.95)
-    sec.left_margin = Cm(0.45)
-    sec.right_margin = Cm(0.45)
+    sec.page_width = Cm(PAGE_W_CM)
+    sec.page_height = Cm(PAGE_H_CM)
+    sec.top_margin = Cm(TOP_CM)
+    sec.bottom_margin = Cm(1.0)
+    sec.left_margin = Cm(LEFT_CM)
+    sec.right_margin = Cm(1.0)
+    sec.header_distance = Cm(0.3)
+    sec.footer_distance = Cm(0.3)
 
     students = data['students']
     for start in range(0, len(students), 8):
@@ -288,6 +336,7 @@ def make_docx(data, out):
 
         for row in grid.rows:
             row.height = Cm(CARD_H_CM)
+            row.height_rule = 2  # EXACT
             for cell in row.cells:
                 cell.width = Cm(CARD_W_CM)
                 cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
@@ -306,14 +355,17 @@ def make_docx(data, out):
             cell.width = Cm(CARD_W_CM)
             _set_cell_margins(cell, top=0, start=0, bottom=0, end=0)
 
-            # Header: two centered lines, with a clear horizontal rule under it.
+            # Header row text with real paragraph break (not literal backslash-n).
             head = cell.paragraphs[0]
             head.alignment = WD_ALIGN_PARAGRAPH.CENTER
             head.paragraph_format.space_before = Pt(0)
             head.paragraph_format.space_after = Pt(0)
             head.paragraph_format.line_spacing = 1.0
-            r = head.add_run(data['center'].strip() + '\\nNGUYỄN TRÌNH')
+            r = head.add_run(data['center'].strip())
             _set_run_font(r, size=10, bold=False)
+            r.add_break()
+            r2 = head.add_run('NGUYỄN TRÌNH')
+            _set_run_font(r2, size=10, bold=False)
             pPr = head._p.get_or_add_pPr()
             from docx.oxml import OxmlElement
             from docx.oxml.ns import qn
@@ -329,17 +381,16 @@ def make_docx(data, out):
             nested = cell.add_table(rows=1, cols=2)
             nested.autofit = False
             nested.alignment = WD_TABLE_ALIGNMENT.CENTER
-            nested.columns[0].width = Cm(3.2)
-            nested.columns[1].width = Cm(CARD_W_CM-3.2)
+            nested.columns[0].width = Cm(PHOTO_W_CM)
+            nested.columns[1].width = Cm(TEXT_W_CM)
             piccell = nested.cell(0,0)
             txt = nested.cell(0,1)
-            piccell.width = Cm(3.2)
-            txt.width = Cm(CARD_W_CM-3.2)
+            piccell.width = Cm(PHOTO_W_CM)
+            txt.width = Cm(TEXT_W_CM)
             piccell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             txt.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             _set_cell_margins(piccell, top=0, start=0, bottom=0, end=0)
-            _set_cell_margins(txt, top=0, start=80, bottom=0, end=80)
-            # Only the vertical divider between portrait and text, like the supplied sample.
+            _set_cell_margins(txt, top=0, start=60, bottom=0, end=60)
             _set_cell_border(piccell, right={'val':'single','sz':'8','color':'000000'})
             _set_cell_border(txt, left={'val':'single','sz':'8','color':'000000'})
 
@@ -350,10 +401,8 @@ def make_docx(data, out):
             pp.paragraph_format.space_after = Pt(0)
             photo = student.get('photo')
             if photo and Path(photo).exists():
-                try:
-                    pp.add_run().add_picture(photo, width=Cm(3.05), height=Cm(4.88))
-                except Exception as exc:
-                    raise RuntimeError(f'Không chèn được ảnh của học viên {student["name"]}: {exc}')
+                photo_bio = prepare_photo(photo)
+                pp.add_run().add_picture(photo_bio, width=Cm(PHOTO_W_CM-0.04), height=Cm(BODY_H_CM-0.04))
             else:
                 rr = pp.add_run('CHƯA CÓ ẢNH')
                 _set_run_font(rr, size=9, bold=False)
@@ -364,14 +413,16 @@ def make_docx(data, out):
             p.paragraph_format.space_before = Pt(0)
             p.paragraph_format.space_after = Pt(0)
             p.paragraph_format.line_spacing = 1.0
-            runs = [
-                ('HỌC VIÊN TẬP LÁI XE\\n', 14, True),
-                (student['name'].strip().upper()+'\\n', 14, True),
-                ('TẬP LÁI XE HẠNG: '+data['class_label'].strip().upper(), 12, True)
-            ]
-            for textval, size, is_bold in runs:
-                rr = p.add_run(textval)
-                _set_run_font(rr, size=size, bold=is_bold)
+
+            r = p.add_run('HỌC VIÊN TẬP LÁI XE')
+            _set_run_font(r, size=14, bold=True)
+            r.add_break()
+            name = student['name'].strip().upper()
+            r = p.add_run(name)
+            _set_run_font(r, size=14, bold=True)
+            r.add_break()
+            r = p.add_run('TẬP LÁI XE HẠNG: '+data['class_label'].strip().upper())
+            _set_run_font(r, size=12, bold=True)
 
         if start+8 < len(students):
             doc.add_page_break()
@@ -382,7 +433,7 @@ import streamlit as st
 
 st.set_page_config(page_title='Tạo thẻ học viên Nguyễn Trình', page_icon='🪪', layout='wide')
 st.title('🪪 TẠO THẺ HỌC VIÊN – NGUYỄN TRÌNH')
-st.caption('Mẫu thẻ CE K16 • Ghép ảnh theo tên • Kiểm tra trước khi xuất • In A4')
+st.caption('Mẫu gốc CE K16 • Giữ tỷ lệ ảnh • Ghép ảnh theo tên • Xuất Word/PDF')
 
 with st.sidebar:
     st.header('Hướng dẫn nhanh')

@@ -25,8 +25,7 @@ BASE = Path(tempfile.gettempdir()) / 'the_hoc_vien_workspace'
 BASE.mkdir(parents=True, exist_ok=True)
 ALLOWED_IMAGES = {'.jpg', '.jpeg', '.png', '.webp'}
 
-# Kích thước lấy theo bố cục thẻ mẫu CE K16 (A4, 2 cột x 4 hàng).
-# Mỗi thẻ: rộng 9,7 cm, cao 6,25 cm; đường viền cắt bao quanh.
+# Kích thước tham chiếu CE K16 (A4, 2 cột x 4 hàng): 9,7 x 6,25 cm/thẻ
 CARD_W_CM = 9.7
 CARD_H_CM = 6.25
 GAP_X_CM = 0.7
@@ -35,30 +34,78 @@ LEFT_CM = 0.45
 TOP_CM = 0.4
 
 
+def clean_text(s):
+    # Xóa các ký tự xuống dòng \n, \r bị dính trong dữ liệu hoặc tên file
+    s = str(s or '').replace('\\n', ' ').replace('\\r', ' ')
+    s = re.sub(r'[\r\n]+', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
 def secure_filename(name):
-    name = Path(str(name)).name
+    name = Path(clean_text(name)).name
     return re.sub(r'[^A-Za-z0-9._-]+', '_', name) or 'upload'
 
 
-def norm(s):
-    s = unicodedata.normalize('NFD', str(s or ''))
+def fold_vietnamese(s):
+    s = unicodedata.normalize('NFD', clean_text(s))
     s = ''.join(c for c in s if unicodedata.category(c) != 'Mn')
     s = s.replace('Đ', 'D').replace('đ', 'd').upper()
-    return re.sub(r'[^A-Z0-9]+', '', s)
+    return s
 
 
-def norm_num(val):
-    s = str(val or '').strip()
-    if not s:
-        return ''
-    try:
-        num = float(s)
-        if num.is_integer():
-            return str(int(num))
-    except ValueError:
-        pass
-    m = re.match(r'^0*(\d+)$', s)
-    return m.group(1) if m else s
+def norm_strict(s):
+    return re.sub(r'[^A-Z0-9]+', '', fold_vietnamese(s))
+
+
+def tokenize_name(s):
+    # Tách từ theo khoảng trắng hoặc dấu gạch dưới/gạch ngang/chấm
+    folded = fold_vietnamese(s)
+    return [t for t in re.split(r'[^A-Z0-9]+', folded) if t]
+
+
+def name_similarity(student_name, file_stem):
+    """
+    Tính điểm khớp giữa tên học viên và tên file ảnh (đã bỏ số STT đầu).
+    Hỗ trợ cả trường hợp tên file bị mất dấu hoặc đổi ký tự có dấu thành '_'.
+    """
+    s_strict = norm_strict(student_name)
+    f_strict = norm_strict(file_stem)
+    if not s_strict or not f_strict:
+        return 0.0
+    if s_strict == f_strict:
+        return 1.0
+
+    s_tokens = tokenize_name(student_name)
+    f_tokens = tokenize_name(file_stem)
+    if not s_tokens or not f_tokens:
+        return 0.0
+
+    # So khớp từng âm tiết (token) cho phép ký tự thiếu/khác do lỗi dấu '_'
+    matched_tokens = 0
+    for st_tok in s_tokens:
+        best_tok = 0.0
+        for ft_tok in f_tokens:
+            if st_tok == ft_tok:
+                best_tok = 1.0
+                break
+            # Ví dụ NGUYEN vs NGUY_N -> NGUY và N đều nằm trong NGUYEN
+            if len(ft_tok) >= 2 and ft_tok in st_tok:
+                best_tok = max(best_tok, len(ft_tok) / len(st_tok))
+            elif len(st_tok) >= 2 and st_tok in ft_tok:
+                best_tok = max(best_tok, len(st_tok) / len(ft_tok))
+            else:
+                # So khớp ký tự đầu và cuối của âm tiết
+                if st_tok[0] == ft_tok[0] and st_tok[-1] == ft_tok[-1] and len(st_tok) == len(ft_tok):
+                    same_pos = sum(1 for a, b in zip(st_tok, ft_tok) if a == b)
+                    best_tok = max(best_tok, same_pos / len(st_tok))
+        matched_tokens += best_tok
+
+    score = matched_tokens / max(len(s_tokens), len(f_tokens))
+    # Ưu tiên khớp tên cuối (tên gọi chính)
+    last_s = s_tokens[-1]
+    if any(last_s == ft or (len(ft) >= 2 and ft in last_s) for ft in f_tokens):
+        score += 0.15
+    return min(score, 1.0)
 
 
 def get_job_state():
@@ -69,18 +116,6 @@ def get_job_state():
     if not job_dir.exists():
         return None
     return state
-
-
-def get_job_data():
-    state = get_job_state()
-    if state and isinstance(state.get('data'), dict):
-        return state['data']
-    job_dir = Path(state['dir']) if state else None
-    if job_dir:
-        f = job_dir / 'data.json'
-        if f.exists():
-            return json.loads(f.read_text(encoding='utf-8'))
-    return None
 
 
 def save_job_data(data):
@@ -98,7 +133,7 @@ def read_students(xlsx_path):
     header_row = None
     headers = {}
     for ri in range(1, min(ws.max_row, 20) + 1):
-        vals = [str(c.value or '').strip().lower() for c in ws[ri]]
+        vals = [clean_text(c.value).lower() for c in ws[ri]]
         if any('họ và tên' in v or 'ho va ten' in v for v in vals):
             header_row = ri
             for ci, v in enumerate(vals, 1):
@@ -106,28 +141,36 @@ def read_students(xlsx_path):
                     headers['name'] = ci
                 if v == 'stt':
                     headers['stt'] = ci
-                if 'ngày sinh' in v or 'ngay sinh' in v:
-                    headers['dob'] = ci
             break
     if not header_row or 'name' not in headers:
         raise ValueError('Không tìm thấy cột Họ và tên trong file Excel.')
 
     students = []
     for row in range(header_row + 1, ws.max_row + 1):
-        name = ws.cell(row, headers['name']).value
-        if not name or not str(name).strip():
+        raw_name = ws.cell(row, headers['name']).value
+        name = clean_text(raw_name)
+        if not name:
             continue
         stt_raw = ws.cell(row, headers.get('stt', 1)).value
-        stt_text = str(stt_raw).strip() if stt_raw is not None and str(stt_raw).strip() else str(len(students) + 1)
+        stt_clean = clean_text(stt_raw)
+        if stt_clean:
+            try:
+                num = float(stt_clean)
+                stt_text = str(int(num)) if num.is_integer() else stt_clean
+            except ValueError:
+                stt_text = stt_clean
+        else:
+            stt_text = str(len(students) + 1)
+
         students.append({
             'stt': stt_text,
-            'name': str(name).strip(),
+            'name': name,
             'photo': None,
             'source': '',
         })
 
-    title = ' '.join(str(ws.cell(r, 1).value or '') for r in range(1, min(header_row, 4) + 1))
-    m = re.search(r'\b([A-Z]{1,3})\s*(?:KHÓA|KHOA)\s*(\d+)', title.upper())
+    title = ' '.join(clean_text(ws.cell(r, 1).value) for r in range(1, min(header_row, 4) + 1))
+    m = re.search(r'\b([A-Z]{1,3})\s*(?:KHÓA|KHOA)\s*(\d+)', fold_vietnamese(title))
     default_class = f'{m.group(1)}-{m.group(2)}' if m else ''
     return students, default_class
 
@@ -151,43 +194,51 @@ def extract_images(archive_path, outdir):
     return sorted([p for p in outdir.iterdir() if p.suffix.lower() in ALLOWED_IMAGES])
 
 
-def strip_leading_number(stem):
-    return re.sub(r'^\s*\d+[\s._-]*', '', stem)
+def split_leading_number_and_name(stem):
+    m = re.match(r'^\s*0*(\d+)[\s._-]*(.*)$', clean_text(stem))
+    if m:
+        return m.group(1), m.group(2).strip()
+    return '', clean_text(stem)
 
 
 def match_photos(students, image_paths):
     used = set()
     unmatched = []
-    by_name = {}
-    by_num = {}
 
+    # 1. Ghép theo độ tương đồng tên trước (ưu tiên khớp cao nhất)
+    scored_pairs = []
+    for s_idx, st in enumerate(students):
+        for p_idx, p in enumerate(image_paths):
+            _, name_part = split_leading_number_and_name(p.stem)
+            score = name_similarity(st['name'], name_part or p.stem)
+            if score >= 0.72:
+                scored_pairs.append((score, s_idx, p_idx, p))
+
+    scored_pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
+    for score, s_idx, p_idx, p in scored_pairs:
+        st = students[s_idx]
+        if not st.get('photo') and p not in used:
+            st['photo'] = str(p)
+            st['source'] = p.name
+            used.add(p)
+
+    # 2. Nếu ảnh chỉ đánh số STT (không có chữ tên) và đúng STT học viên thì mới ghép theo STT
+    by_num_only = {}
     for p in image_paths:
-        stem_clean = strip_leading_number(p.stem)
-        norm_stem = norm(stem_clean)
-        if norm_stem and norm_stem not in by_name:
-            by_name[norm_stem] = p
-
-        m = re.match(r'^\s*(\d+)[\s._-]*(.*)$', p.stem)
-        if m:
-            num_key = norm_num(m.group(1))
-            if num_key and num_key not in by_num:
-                by_num[num_key] = p
+        if p in used:
+            continue
+        num_part, name_part = split_leading_number_and_name(p.stem)
+        if num_part and not norm_strict(name_part):
+            by_num_only.setdefault(num_part, p)
 
     for st in students:
-        key = norm(st['name'])
-        candidate = by_name.get(key)
-        if candidate is None:
-            stt_key = norm_num(st['stt'])
-            num_cand = by_num.get(stt_key)
-            if num_cand:
-                rem = norm(strip_leading_number(num_cand.stem))
-                # Chỉ ghép theo STT nếu phần tên trùng hoặc không có chữ cái tên khác
-                if not rem or rem == key:
-                    candidate = num_cand
-        if candidate and candidate not in used:
-            st['photo'] = str(candidate)
-            st['source'] = candidate.name
-            used.add(candidate)
+        if not st.get('photo'):
+            stt_key = split_leading_number_and_name(st['stt'])[0] or clean_text(st['stt'])
+            cand = by_num_only.get(stt_key)
+            if cand and cand not in used:
+                st['photo'] = str(cand)
+                st['source'] = cand.name
+                used.add(cand)
 
     for p in image_paths:
         if p not in used:
@@ -195,24 +246,47 @@ def match_photos(students, image_paths):
     return students, unmatched
 
 
-def register_font():
-    candidates = [
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+def find_vietnamese_font_pair():
+    pairs = [
+        (
+            '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+            '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+        ),
+        (
+            '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+            '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+        ),
+        (
+            'C:/Windows/Fonts/arial.ttf',
+            'C:/Windows/Fonts/arialbd.ttf',
+        ),
+        (
+            'C:/Windows/Fonts/times.ttf',
+            'C:/Windows/Fonts/timesbd.ttf',
+        ),
     ]
-    if all(Path(p).exists() for p in candidates):
-        if 'DV' not in pdfmetrics.getRegisteredFontNames():
-            pdfmetrics.registerFont(TTFont('DV', candidates[0]))
-        if 'DV-Bold' not in pdfmetrics.getRegisteredFontNames():
-            pdfmetrics.registerFont(TTFont('DV-Bold', candidates[1]))
+    for reg, bld in pairs:
+        if Path(reg).exists() and Path(bld).exists():
+            return reg, bld
+    return None, None
+
+
+def register_font():
+    reg, bld = find_vietnamese_font_pair()
+    if reg and bld:
+        if 'VN-Reg' not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont('VN-Reg', reg))
+        if 'VN-Bold' not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont('VN-Bold', bld))
         return True
     return False
 
 
 def make_pdf(data, out):
     font_ok = register_font()
-    regular = 'DV' if font_ok else 'Helvetica'
-    bold = 'DV-Bold' if font_ok else 'Helvetica-Bold'
+    regular = 'VN-Reg' if font_ok else 'Helvetica'
+    bold = 'VN-Bold' if font_ok else 'Helvetica-Bold'
+
     W, H = A4
     c = canvas.Canvas(str(out), pagesize=A4)
     cardw = CARD_W_CM * cm
@@ -222,6 +296,8 @@ def make_pdf(data, out):
     left = LEFT_CM * cm
     top = TOP_CM * cm
     students = data['students']
+    center_text = clean_text(data.get('center', ''))
+    class_text = clean_text(data.get('class_label', ''))
 
     for idx, st in enumerate(students):
         pos = idx % 8
@@ -235,7 +311,7 @@ def make_pdf(data, out):
         header_h = 1.3 * cm
         c.line(x, y + cardh - header_h, x + cardw, y + cardh - header_h)
         c.setFont(regular, 8.5)
-        c.drawCentredString(x + cardw / 2, y + cardh - 0.42 * cm, str(data.get('center', '')))
+        c.drawCentredString(x + cardw / 2, y + cardh - 0.42 * cm, center_text)
         c.drawCentredString(x + cardw / 2, y + cardh - 0.88 * cm, 'NGUYỄN TRÌNH')
 
         photo_w = 3.2 * cm
@@ -268,7 +344,7 @@ def make_pdf(data, out):
         c.setFont(bold, 10)
         c.drawCentredString(tx + tw / 2, mid + 0.55 * cm, 'HỌC VIÊN TẬP LÁI XE')
 
-        name = str(st.get('name', '')).upper()
+        name = clean_text(st.get('name', '')).upper()
         fs = 10.0
         while pdfmetrics.stringWidth(name, bold, fs) > tw and fs > 7.0:
             fs -= 0.5
@@ -276,15 +352,30 @@ def make_pdf(data, out):
         c.drawCentredString(tx + tw / 2, mid + 0.05 * cm, name)
 
         c.setFont(bold, 9.5)
-        c.drawCentredString(tx + tw / 2, mid - 0.55 * cm, 'TẬP LÁI XE HẠNG: ' + str(data.get('class_label', '')))
+        c.drawCentredString(tx + tw / 2, mid - 0.55 * cm, 'TẬP LÁI XE HẠNG: ' + class_text)
 
         if pos == 7 or idx == len(students) - 1:
             c.showPage()
     c.save()
+    return font_ok
+
+
+def add_lines(paragraph, lines, font_size, bold=False, font_name='Times New Roman'):
+    for idx, line in enumerate(lines):
+        r = paragraph.add_run(clean_text(line))
+        r.bold = bold
+        r.font.name = font_name
+        r.font.size = Pt(font_size)
+        if idx < len(lines) - 1:
+            r.add_break()
 
 
 def make_docx(data, out):
     doc = Document()
+    normal_style = doc.styles['Normal']
+    normal_style.font.name = 'Times New Roman'
+    normal_style.font.size = Pt(11)
+
     sec = doc.sections[0]
     sec.page_width = Cm(21)
     sec.page_height = Cm(29.7)
@@ -294,6 +385,9 @@ def make_docx(data, out):
     sec.right_margin = Cm(0.45)
 
     students = data['students']
+    center_text = clean_text(data.get('center', ''))
+    class_text = clean_text(data.get('class_label', ''))
+
     for start in range(0, len(students), 8):
         chunk = students[start:start + 8]
         grid = doc.add_table(rows=4, cols=2)
@@ -310,9 +404,7 @@ def make_docx(data, out):
             cell.text = ''
             head = cell.paragraphs[0]
             head.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            rr = head.add_run(str(data.get('center', '')) + '\nNGUYỄN TRÌNH')
-            rr.font.name = 'Times New Roman'
-            rr.font.size = Pt(9)
+            add_lines(head, [center_text, 'NGUYỄN TRÌNH'], font_size=9, bold=False)
 
             nested = cell.add_table(rows=1, cols=2)
             nested.autofit = False
@@ -328,26 +420,35 @@ def make_docx(data, out):
                 try:
                     pp.add_run().add_picture(st['photo'], width=Cm(3.0), height=Cm(4.9))
                 except Exception:
-                    pp.add_run('ẢNH')
+                    add_lines(pp, ['ẢNH'], font_size=10, bold=True)
             else:
-                piccell.text = 'CHƯA CÓ ẢNH'
+                pp = piccell.paragraphs[0]
+                pp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                add_lines(pp, ['CHƯA CÓ ẢNH'], font_size=9, bold=False)
 
             txt = nested.cell(0, 1)
             txt.width = Cm(6.25)
             txt.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-            txt.text = ''
             p = txt.paragraphs[0]
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            lines = [
-                ('HỌC VIÊN TẬP LÁI XE\n', 12),
-                (str(st.get('name', '')).upper() + '\n', 12),
-                ('TẬP LÁI XE HẠNG: ' + str(data.get('class_label', '')), 11),
-            ]
-            for textval, size in lines:
-                r = p.add_run(textval)
-                r.bold = True
-                r.font.name = 'Times New Roman'
-                r.font.size = Pt(size)
+
+            student_name = clean_text(st.get('name', '')).upper()
+            r1 = p.add_run('HỌC VIÊN TẬP LÁI XE')
+            r1.bold = True
+            r1.font.name = 'Times New Roman'
+            r1.font.size = Pt(12)
+            r1.add_break()
+
+            r2 = p.add_run(student_name)
+            r2.bold = True
+            r2.font.name = 'Times New Roman'
+            r2.font.size = Pt(12)
+            r2.add_break()
+
+            r3 = p.add_run('TẬP LÁI XE HẠNG: ' + class_text)
+            r3.bold = True
+            r3.font.name = 'Times New Roman'
+            r3.font.size = Pt(11)
 
         if start + 8 < len(students):
             doc.add_page_break()
@@ -420,7 +521,6 @@ if st.button('ĐỌC DANH SÁCH VÀ GHÉP ẢNH', type='primary', use_container_
                     target.write_bytes(uploaded.getvalue())
                     paths.append(target)
 
-            # Loại bỏ trùng đường dẫn nếu có
             unique_paths = list(dict.fromkeys(paths))
             students, unmatched = match_photos(students, unique_paths)
             data = {
@@ -451,9 +551,13 @@ if job_state:
     st.subheader('2. Kiểm tra và xác nhận ghép ảnh')
     c1, c2 = st.columns(2)
     with c1:
-        data['class_label'] = st.text_input('Khóa / hạng hiển thị trên thẻ', value=data.get('class_label', 'CE'))
+        data['class_label'] = clean_text(
+            st.text_input('Khóa / hạng hiển thị trên thẻ', value=data.get('class_label', 'CE'))
+        )
     with c2:
-        data['center'] = st.text_input('Tên trung tâm', value=data.get('center', 'TRUNG TÂM GDNN VÀ SHLX'))
+        data['center'] = clean_text(
+            st.text_input('Tên trung tâm', value=data.get('center', 'TRUNG TÂM GDNN VÀ SHLX'))
+        )
 
     for i, student in enumerate(data['students']):
         current = str(Path(student['photo'])) if student.get('photo') else '(Không chọn ảnh)'
@@ -497,8 +601,10 @@ if job_state:
     with out1:
         if st.button('TẠO PDF A4', use_container_width=True):
             try:
-                make_pdf(data, pdf_path)
+                font_ok = make_pdf(data, pdf_path)
                 st.session_state.pdf_ready = True
+                if not font_ok:
+                    st.warning('Không tìm thấy font tiếng Việt trên hệ thống nên PDF có thể thiếu dấu; hãy ưu tiên tải file Word để in hoặc thêm `fonts-dejavu-core` vào `packages.txt`.')
             except Exception as exc:
                 st.session_state.pdf_ready = False
                 st.error(f'Lỗi tạo PDF: {exc}')

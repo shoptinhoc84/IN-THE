@@ -1,2 +1,0 @@
-unar
-fonts-dejavu-core

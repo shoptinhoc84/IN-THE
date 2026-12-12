@@ -38,6 +38,17 @@ def remove_accents(text: str) -> str:
     nfkd = unicodedata.normalize("NFKD", text)
     return "".join([c for c in nfkd if not unicodedata.combining(c)]).upper()
 
+def clean_course_label(raw_val: str) -> str:
+    s = re.sub(r"\s+", " ", str(raw_val or "")).strip()
+    if not s or s.lower() == "nan":
+        return "CE-16"
+    # Loại bỏ năm ở cuối dạng ".2026" và đổi dấu chấm thành gạch ngang
+    s = re.sub(r"\.20\d{2}$", "", s)
+    s = s.replace(".", "-").upper()
+    # Nếu vô tình dính lịch học sau dấu cách như "CE-16 T2-T6", giữ phần hạng/khóa
+    s = re.sub(r"\s+(T2|T3|T4|T5|T6|T7|CN).*$", "", s, flags=re.IGNORECASE).strip()
+    return s
+
 # ==========================================
 # 2. TỰ ĐỘNG NẮN THẲNG & CROP CHUẨN KHUNG ẢNH THẺ
 # ==========================================
@@ -63,11 +74,6 @@ def auto_straighten_and_crop(
     auto_trim_scan=True,
     face_center=True
 ) -> Image.Image:
-    """
-    Xử lý ảnh đầu vào kích thước bất kỳ:
-    - Bỏ viền trắng máy scan + nắn thẳng độ nghiêng
-    - Căn khuôn mặt vào giữa theo chuẩn ảnh thẻ (tỷ lệ 3.04 x 4.59 cm)
-    """
     img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
 
@@ -177,8 +183,9 @@ def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
     if not name_col:
         return pd.DataFrame()
 
+    # Ưu tiên cột hạng/khóa trước cột lịch học để tránh dính "T2-T6"
     class_col = None
-    for key in ["khóa học", "hạng đào tạo", "lịch học", "hạng", "khóa"]:
+    for key in ["hạng đào tạo", "khóa học", "hạng", "khóa"]:
         for c in df.columns:
             if key in c.lower():
                 class_col = c
@@ -193,16 +200,48 @@ def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
 
     if class_col:
         raw_class = df.loc[result.index, class_col].fillna("").astype(str).str.strip()
-        result["Hạng_Khóa"] = raw_class.apply(lambda x: re.sub(r"\.20\d{2}$", "", x).replace(".", "-"))
+        result["Hạng_Khóa"] = raw_class.apply(clean_course_label)
     else:
-        result["Hạng_Khóa"] = ""
+        result["Hạng_Khóa"] = "CE-16"
 
     result.reset_index(drop=True, inplace=True)
     return result
 
 # ==========================================
-# 4. TẠO FILE WORD (DOCX) CHUẨN MẪU THẺ
+# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KÍCH THƯỚC DỰA TRÊN DXA
 # ==========================================
+def cm_to_dxa(cm_val: float) -> int:
+    return int(round(cm_val * 566.929))
+
+def set_fixed_table_layout(table, col_widths_cm: list):
+    tblPr = table._tbl.tblPr
+    tblW = OxmlElement("w:tblW")
+    tblW.set(qn("w:w"), str(sum(cm_to_dxa(w) for w in col_widths_cm)))
+    tblW.set(qn("w:type"), "dxa")
+    tblPr.append(tblW)
+
+    tblLayout = OxmlElement("w:tblLayout")
+    tblLayout.set(qn("w:type"), "fixed")
+    tblPr.append(tblLayout)
+
+    # Cập nhật tblGrid
+    tblGrid = table._tbl.tblGrid
+    for child in list(tblGrid):
+        tblGrid.remove(child)
+    for w in col_widths_cm:
+        gridCol = OxmlElement("w:gridCol")
+        gridCol.set(qn("w:w"), str(cm_to_dxa(w)))
+        tblGrid.append(gridCol)
+
+def set_cell_width_dxa(cell, width_cm: float):
+    tcPr = cell._tc.get_or_add_tcPr()
+    for old in tcPr.findall(qn("w:tcW")):
+        tcPr.remove(old)
+    tcW = OxmlElement("w:tcW")
+    tcW.set(qn("w:w"), str(cm_to_dxa(width_cm)))
+    tcW.set(qn("w:type"), "dxa")
+    tcPr.append(tcW)
+
 def set_cell_border(cell, **kwargs):
     tc = cell._tc
     tcPr = tc.get_or_add_tcPr()
@@ -225,6 +264,8 @@ def set_cell_border(cell, **kwargs):
 def set_cell_margins(cell, top=0, bottom=0, left=0, right=0):
     tc = cell._tc
     tcPr = tc.get_or_add_tcPr()
+    for old in tcPr.findall(qn("w:tcMar")):
+        tcPr.remove(old)
     tcMar = OxmlElement("w:tcMar")
     for m, val in [("top", top), ("bottom", bottom), ("left", left), ("right", right)]:
         node = OxmlElement(f"w:{m}")
@@ -242,21 +283,22 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)
     sec.page_height = Cm(29.7)
-    sec.top_margin = Cm(0.8)
-    sec.bottom_margin = Cm(0.8)
+    sec.top_margin = Cm(0.75)
+    sec.bottom_margin = Cm(0.75)
     sec.left_margin = Cm(0.8)
     sec.right_margin = Cm(0.8)
 
-    style = doc.styles["Normal"]
-    style.font.name = "Times New Roman"
-    style.font.size = Pt(11)
+    # Tổng chiều rộng vùng in = 21.0 - 1.6 = 19.4 cm
+    # 2 thẻ * 9.2 cm + khe giữa 1.0 cm = 19.4 cm
+    card_w = 9.2
+    gap_w = 1.0
+    img_col_w = 3.06
+    txt_col_w = card_w - img_col_w  # 6.14 cm
 
     outer_table = doc.add_table(rows=0, cols=3)
     outer_table.alignment = WD_TABLE_ALIGNMENT.CENTER
     outer_table.autofit = False
-
-    col_card_w = Cm(9.3)
-    col_gap_w = Cm(0.6)
+    set_fixed_table_layout(outer_table, [card_w, gap_w, card_w])
 
     border_style = {"sz": 6, "val": "single", "color": "000000"}
     no_border = {"sz": 0, "val": "none", "color": "auto"}
@@ -267,20 +309,20 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
         prevent_row_split(r_head)
         prevent_row_split(r_body)
 
-        r_head.height = Cm(1.15)
-        r_body.height = Cm(4.65)
+        r_head.height = Cm(1.1)
+        r_body.height = Cm(4.62)
+
+        set_cell_width_dxa(r_head.cells[1], gap_w)
+        set_cell_width_dxa(r_body.cells[1], gap_w)
+        set_cell_border(r_head.cells[1], top=no_border, bottom=no_border, left=no_border, right=no_border)
+        set_cell_border(r_body.cells[1], top=no_border, bottom=no_border, left=no_border, right=no_border)
 
         for idx_in_pair, col_start in enumerate([0, 2]):
             item_idx = i + idx_in_pair
             c_head = r_head.cells[col_start]
             c_body = r_body.cells[col_start]
-            c_head.width = col_card_w
-            c_body.width = col_card_w
-
-            set_cell_border(r_head.cells[1], top=no_border, bottom=no_border, left=no_border, right=no_border)
-            set_cell_border(r_body.cells[1], top=no_border, bottom=no_border, left=no_border, right=no_border)
-            r_head.cells[1].width = col_gap_w
-            r_body.cells[1].width = col_gap_w
+            set_cell_width_dxa(c_head, card_w)
+            set_cell_width_dxa(c_body, card_w)
 
             if item_idx >= len(cards_data):
                 set_cell_border(c_head, top=no_border, bottom=no_border, left=no_border, right=no_border)
@@ -289,10 +331,11 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
 
             student = cards_data[item_idx]
             full_name = student["name"]
-            hang_text = course_override.strip() if course_override.strip() else student["course"]
+            hang_text = clean_course_label(course_override) if course_override.strip() else clean_course_label(student["course"])
 
+            # --- Ô TIÊU ĐỀ TRÊN ---
             set_cell_border(c_head, top=border_style, left=border_style, right=border_style, bottom=border_style)
-            set_cell_margins(c_head, top=40, bottom=40, left=60, right=60)
+            set_cell_margins(c_head, top=30, bottom=30, left=50, right=50)
             c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
             p1 = c_head.paragraphs[0]
@@ -301,7 +344,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             p1.paragraph_format.space_after = Pt(1)
             run1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
             run1.font.name = "Times New Roman"
-            run1.font.size = Pt(10.5)
+            run1.font.size = Pt(10)
             run1.bold = True
 
             p2 = c_head.add_paragraph()
@@ -310,24 +353,27 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             p2.paragraph_format.space_after = Pt(0)
             run2 = p2.add_run("NGUYỄN TRÌNH")
             run2.font.name = "Times New Roman"
-            run2.font.size = Pt(11)
+            run2.font.size = Pt(10.5)
             run2.bold = True
 
+            # --- Ô NỘI DUNG DƯỚI ---
             set_cell_border(c_body, top=border_style, left=border_style, right=border_style, bottom=border_style)
             set_cell_margins(c_body, top=0, bottom=0, left=0, right=0)
 
             inner = c_body.add_table(rows=1, cols=2)
             inner.autofit = False
+            set_fixed_table_layout(inner, [img_col_w, txt_col_w])
+
             c_img = inner.rows[0].cells[0]
             c_txt = inner.rows[0].cells[1]
-            c_img.width = Cm(3.06)
-            c_txt.width = Cm(6.24)
-            inner.rows[0].height = Cm(4.62)
+            set_cell_width_dxa(c_img, img_col_w)
+            set_cell_width_dxa(c_txt, txt_col_w)
+            inner.rows[0].height = Cm(4.60)
 
             set_cell_border(c_img, top=no_border, left=no_border, bottom=no_border, right=border_style)
             set_cell_border(c_txt, top=no_border, left=border_style, bottom=no_border, right=no_border)
             set_cell_margins(c_img, top=10, bottom=10, left=10, right=10)
-            set_cell_margins(c_txt, top=60, bottom=60, left=60, right=60)
+            set_cell_margins(c_txt, top=50, bottom=50, left=60, right=60)
 
             c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
             c_txt.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
@@ -340,7 +386,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
                 img_buf = io.BytesIO()
                 student["image"].save(img_buf, format="PNG")
                 img_buf.seek(0)
-                p_img.add_run().add_picture(img_buf, width=Cm(3.02), height=Cm(4.56))
+                p_img.add_run().add_picture(img_buf, width=Cm(3.00), height=Cm(4.53))
             else:
                 r_noimg = p_img.add_run("(Chưa có ảnh)")
                 r_noimg.font.size = Pt(9)
@@ -349,33 +395,40 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             p_t1 = c_txt.paragraphs[0]
             p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t1.paragraph_format.space_before = Pt(0)
-            p_t1.paragraph_format.space_after = Pt(8)
+            p_t1.paragraph_format.space_after = Pt(6)
             rt1 = p_t1.add_run("HỌC VIÊN TẬP LÁI XE")
             rt1.font.name = "Times New Roman"
-            rt1.font.size = Pt(14)
+            rt1.font.size = Pt(12.5)
             rt1.bold = True
 
+            # Tự động điều chỉnh cỡ chữ theo độ dài tên để không tràn khung
+            name_font_pt = 14.0 if len(full_name) <= 18 else (12.5 if len(full_name) <= 23 else 11.0)
             p_t2 = c_txt.add_paragraph()
             p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t2.paragraph_format.space_before = Pt(0)
-            p_t2.paragraph_format.space_after = Pt(8)
+            p_t2.paragraph_format.space_after = Pt(6)
             rt2 = p_t2.add_run(full_name)
             rt2.font.name = "Times New Roman"
-            rt2.font.size = Pt(15.5)
+            rt2.font.size = Pt(name_font_pt)
             rt2.bold = True
             rt2.font.color.rgb = RGBColor(0, 0, 0)
 
+            hang_full = f"TẬP LÁI XE HẠNG: {hang_text}"
+            hang_font_pt = 11.5 if len(hang_full) <= 24 else 10.0
             p_t3 = c_txt.add_paragraph()
             p_t3.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t3.paragraph_format.space_before = Pt(0)
             p_t3.paragraph_format.space_after = Pt(0)
-            rt3 = p_t3.add_run(f"TẬP LÁI XE HẠNG: {hang_text}")
+            rt3 = p_t3.add_run(hang_full)
             rt3.font.name = "Times New Roman"
-            rt3.font.size = Pt(13)
+            rt3.font.size = Pt(hang_font_pt)
             rt3.bold = True
 
         r_space = outer_table.add_row()
         r_space.height = Cm(0.25)
+        set_cell_width_dxa(r_space.cells[0], card_w)
+        set_cell_width_dxa(r_space.cells[1], gap_w)
+        set_cell_width_dxa(r_space.cells[2], card_w)
         for idx_c in range(3):
             set_cell_border(r_space.cells[idx_c], top=no_border, bottom=no_border, left=no_border, right=no_border)
 
@@ -499,7 +552,7 @@ if not df_students.empty:
         {
             "STT": idx + 1,
             "Họ và tên": c["name"],
-            "Hạng/Khóa": course_override or c["course"],
+            "Hạng/Khóa": clean_course_label(course_override) if course_override.strip() else clean_course_label(c["course"]),
             "File ảnh khớp": c["file"],
             "Trạng thái": c["status"]
         }
@@ -513,7 +566,7 @@ if not df_students.empty:
         cols = st.columns(len(preview_items))
         for col, item in zip(cols, preview_items):
             with col:
-                st.image(item["image"], caption=f"{item['name']}\n({course_override or item['course']})", use_container_width=True)
+                st.image(item["image"], caption=f"{item['name']}\n({clean_course_label(course_override) if course_override.strip() else clean_course_label(item['course'])})", use_container_width=True)
 
     if cards_data:
         docx_bytes = build_cards_docx(cards_data, course_override=course_override)

@@ -1,5 +1,0 @@
-streamlit
-openpyxl
-Pillow
-reportlab
-python-docx

@@ -12,8 +12,8 @@ import docx
 from docx.shared import Cm, Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
-from docx.oxml import OxmlElement, parse_xml
-from docx.oxml.ns import nsdecls, qn
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
 st.set_page_config(
     page_title="Tạo Thẻ Học Viên Tự Động - Nguyễn Trình",
@@ -27,11 +27,8 @@ st.set_page_config(
 def normalize_name(text: str) -> str:
     if not text:
         return ""
-    # Bỏ phần mở rộng nếu là tên file
     text = os.path.splitext(str(text))[0]
-    # Bỏ số thứ tự, dấu gạch ngang, gạch dưới ở đầu (vd: "1 NGUYỄN TUẤN ANH" -> "NGUYỄN TUẤN ANH")
     text = re.sub(r"^[\d\s\.\-\_]+", "", text)
-    # Chuẩn hóa Unicode NFC và viết hoa gọn khoảng trắng
     text = unicodedata.normalize("NFC", text).strip().upper()
     text = re.sub(r"\s+", " ", text)
     return text
@@ -44,7 +41,28 @@ def remove_accents(text: str) -> str:
 # ==========================================
 # 2. TỰ ĐỘNG NẮN THẲNG & CROP CHUẨN KHUNG ẢNH THẺ
 # ==========================================
-def auto_straighten_and_crop(pil_img: Image.Image, target_w_px=608, target_h_px=918, auto_trim_scan=True, face_center=True) -> Image.Image:
+def load_face_cascade():
+    data_obj = getattr(cv2, "data", None)
+    cascade_dir = getattr(data_obj, "haarcascades", None) if data_obj is not None else None
+    candidates = []
+    if cascade_dir:
+        candidates.append(os.path.join(cascade_dir, "haarcascade_frontalface_default.xml"))
+    candidates.append("haarcascade_frontalface_default.xml")
+
+    for path in candidates:
+        if path and os.path.exists(path):
+            cascade = cv2.CascadeClassifier(path)
+            if not cascade.empty():
+                return cascade
+    return None
+
+def auto_straighten_and_crop(
+    pil_img: Image.Image,
+    target_w_px=608,
+    target_h_px=918,
+    auto_trim_scan=True,
+    face_center=True
+) -> Image.Image:
     """
     Xử lý ảnh đầu vào kích thước bất kỳ:
     - Bỏ viền trắng máy scan + nắn thẳng độ nghiêng
@@ -53,11 +71,9 @@ def auto_straighten_and_crop(pil_img: Image.Image, target_w_px=608, target_h_px=
     img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
 
-    # Bước 1: Cắt bỏ viền trắng scan & nắn thẳng nếu ảnh có nền trắng bao quanh
     if auto_trim_scan:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         blur = cv2.GaussianBlur(gray, (5, 5), 0)
-        # Vùng ảnh thẻ thật tối hơn nền trắng máy scan (< 242)
         mask = (blur < 242).astype(np.uint8) * 255
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
@@ -67,7 +83,6 @@ def auto_straighten_and_crop(pil_img: Image.Image, target_w_px=608, target_h_px=
         if contours:
             c = max(contours, key=cv2.contourArea)
             area_ratio = cv2.contourArea(c) / (w * h)
-            # Nếu vùng ảnh nằm gọn trong trang scan (chiếm 20% - 96% diện tích)
             if 0.20 < area_ratio < 0.96:
                 rect = cv2.minAreaRect(c)
                 angle = rect[2]
@@ -76,7 +91,6 @@ def auto_straighten_and_crop(pil_img: Image.Image, target_w_px=608, target_h_px=
                 elif angle > 45:
                     angle -= 90
 
-                # Xoay thẳng nếu bị nghiêng nhẹ (-12 đến 12 độ)
                 if 0.2 < abs(angle) <= 12.0:
                     M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
                     img = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
@@ -88,7 +102,6 @@ def auto_straighten_and_crop(pil_img: Image.Image, target_w_px=608, target_h_px=
                     c = max(contours, key=cv2.contourArea)
 
                 x, y, bw, bh = cv2.boundingRect(c)
-                # Gọt nhẹ 2.5% viền mép giấy/bóng đổ
                 pad_x = int(bw * 0.025)
                 pad_y = int(bh * 0.025)
                 x1, y1 = max(0, x + pad_x), max(0, y + pad_y)
@@ -96,34 +109,34 @@ def auto_straighten_and_crop(pil_img: Image.Image, target_w_px=608, target_h_px=
                 if (x2 - x1) > 60 and (y2 - y1) > 60:
                     img = img[y1:y2, x1:x2]
 
-    # Bước 2: Crop đúng tỷ lệ khung thẻ (3.04 / 4.59) và căn chuẩn khuôn mặt
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / target_h_px
     cropped = None
 
     if face_center:
-        face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        faces = face_cascade.detectMultiScale(
-            f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.15), int(ch * 0.15))
-        )
-        if len(faces) > 0:
-            fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-            cx = fx + fw / 2.0
-            cy = fy + fh * 0.45  # Tâm mắt/mặt chuẩn nằm khoảng 43% từ mép trên
+        face_cascade = load_face_cascade()
+        if face_cascade is not None:
+            f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            faces = face_cascade.detectMultiScale(
+                f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.15), int(ch * 0.15))
+            )
+            if len(faces) > 0:
+                fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+                cx = fx + fw / 2.0
+                cy = fy + fh * 0.45
 
-            if cw / ch > target_ratio:
-                crop_h = ch
-                crop_w = int(crop_h * target_ratio)
-                x1 = int(np.clip(cx - crop_w / 2.0, 0, cw - crop_w))
-                y1 = 0
-            else:
-                crop_w = cw
-                crop_h = int(crop_w / target_ratio)
-                x1 = 0
-                y1 = int(np.clip(cy - crop_h * 0.43, 0, ch - crop_h))
+                if cw / ch > target_ratio:
+                    crop_h = ch
+                    crop_w = int(crop_h * target_ratio)
+                    x1 = int(np.clip(cx - crop_w / 2.0, 0, cw - crop_w))
+                    y1 = 0
+                else:
+                    crop_w = cw
+                    crop_h = int(crop_w / target_ratio)
+                    x1 = 0
+                    y1 = int(np.clip(cy - crop_h * 0.43, 0, ch - crop_h))
 
-            cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
+                cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
 
     if cropped is None:
         if cw / ch > target_ratio:
@@ -145,7 +158,6 @@ def auto_straighten_and_crop(pil_img: Image.Image, target_w_px=608, target_h_px=
 # ==========================================
 def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
     df_raw = pd.read_excel(uploaded_excel, sheet_name=sheet_name, header=None)
-    # Tìm dòng tiêu đề chứa chữ "Họ tên" hoặc "Họ và tên"
     header_row = 0
     for idx, row in df_raw.iterrows():
         row_str = " ".join([str(v).lower() for v in row.values if pd.notna(v)])
@@ -156,7 +168,6 @@ def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
     df = pd.read_excel(uploaded_excel, sheet_name=sheet_name, header=header_row)
     df.columns = [str(c).strip() for c in df.columns]
 
-    # Tìm cột họ tên
     name_col = None
     for c in df.columns:
         cl = c.lower()
@@ -166,7 +177,6 @@ def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
     if not name_col:
         return pd.DataFrame()
 
-    # Tìm cột hạng / khóa học / lịch học nếu có
     class_col = None
     for key in ["khóa học", "hạng đào tạo", "lịch học", "hạng", "khóa"]:
         for c in df.columns:
@@ -183,7 +193,6 @@ def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
 
     if class_col:
         raw_class = df.loc[result.index, class_col].fillna("").astype(str).str.strip()
-        # Rút gọn dạng "B01.K19.2026" -> "B01-K19" hoặc giữ nguyên
         result["Hạng_Khóa"] = raw_class.apply(lambda x: re.sub(r"\.20\d{2}$", "", x).replace(".", "-"))
     else:
         result["Hạng_Khóa"] = ""
@@ -229,10 +238,6 @@ def prevent_row_split(row):
     trPr.append(OxmlElement("w:cantSplit"))
 
 def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
-    """
-    Tạo file Word bố trí 2 cột thẻ / hàng (8 thẻ / trang A4),
-    đúng kích thước và khung đơn giản như mẫu CE K16.docx.
-    """
     doc = docx.Document()
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)
@@ -242,12 +247,10 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     sec.left_margin = Cm(0.8)
     sec.right_margin = Cm(0.8)
 
-    # Cài font mặc định Times New Roman
     style = doc.styles["Normal"]
     style.font.name = "Times New Roman"
     style.font.size = Pt(11)
 
-    # Bảng ngoài: 2 cột thẻ, ở giữa có 1 cột khe hở nhỏ 0.4cm để cắt dễ dàng
     outer_table = doc.add_table(rows=0, cols=3)
     outer_table.alignment = WD_TABLE_ALIGNMENT.CENTER
     outer_table.autofit = False
@@ -259,7 +262,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     no_border = {"sz": 0, "val": "none", "color": "auto"}
 
     for i in range(0, len(cards_data), 2):
-        # Mỗi cặp 2 thẻ chiếm 2 hàng trong bảng ngoài (Hàng 0: Tiêu đề, Hàng 1: Ảnh + Thông tin)
         r_head = outer_table.add_row()
         r_body = outer_table.add_row()
         prevent_row_split(r_head)
@@ -275,7 +277,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             c_head.width = col_card_w
             c_body.width = col_card_w
 
-            # Xóa border cột giữa
             set_cell_border(r_head.cells[1], top=no_border, bottom=no_border, left=no_border, right=no_border)
             set_cell_border(r_body.cells[1], top=no_border, bottom=no_border, left=no_border, right=no_border)
             r_head.cells[1].width = col_gap_w
@@ -290,7 +291,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             full_name = student["name"]
             hang_text = course_override.strip() if course_override.strip() else student["course"]
 
-            # --- Ô TIÊU ĐỀ TRÊN ---
             set_cell_border(c_head, top=border_style, left=border_style, right=border_style, bottom=border_style)
             set_cell_margins(c_head, top=40, bottom=40, left=60, right=60)
             c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
@@ -313,7 +313,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             run2.font.size = Pt(11)
             run2.bold = True
 
-            # --- Ô NỘI DUNG DƯỚI (Chứa bảng con 2 cột: Trái là Ảnh 3.04x4.59cm, Phải là Chữ) ---
             set_cell_border(c_body, top=border_style, left=border_style, right=border_style, bottom=border_style)
             set_cell_margins(c_body, top=0, bottom=0, left=0, right=0)
 
@@ -333,7 +332,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
             c_txt.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
-            # Chèn ảnh đã crop chuẩn 3.04 x 4.59 cm
             p_img = c_img.paragraphs[0]
             p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_img.paragraph_format.space_before = Pt(0)
@@ -348,7 +346,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
                 r_noimg.font.size = Pt(9)
                 r_noimg.italic = True
 
-            # Chèn chữ bên phải
             p_t1 = c_txt.paragraphs[0]
             p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t1.paragraph_format.space_before = Pt(0)
@@ -377,7 +374,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             rt3.font.size = Pt(13)
             rt3.bold = True
 
-        # Thêm 1 dòng trống mỏng ngăn cách các hàng thẻ
         r_space = outer_table.add_row()
         r_space.height = Cm(0.25)
         for idx_c in range(3):
@@ -432,7 +428,6 @@ with col2:
         accept_multiple_files=True
     )
 
-# Đọc và lập chỉ mục toàn bộ ảnh tải lên
 image_dict_exact = {}
 image_dict_no_accent = {}
 
@@ -455,7 +450,6 @@ if uploaded_files:
 
     st.info(f"📸 Đã nạp **{len(image_dict_exact)}** ảnh học viên sẵn sàng ghép tự động.")
 
-# Xử lý ghép nối và hiển thị kết quả
 if not df_students.empty:
     st.divider()
     st.subheader("3️⃣ Kiểm tra ghép ảnh & Xuất file Word in thẻ")
@@ -501,14 +495,18 @@ if not df_students.empty:
     c_stat2.metric("Đã ghép khớp ảnh", matched_count)
     c_stat3.metric("Chưa có ảnh", len(df_students) - matched_count)
 
-    # Hiển thị bảng đối chiếu
     summary_df = pd.DataFrame([
-        {"STT": idx + 1, "Họ và tên": c["name"], "Hạng/Khóa": course_override or c["course"], "File ảnh khớp": c["file"], "Trạng thái": c["status"]}
+        {
+            "STT": idx + 1,
+            "Họ và tên": c["name"],
+            "Hạng/Khóa": course_override or c["course"],
+            "File ảnh khớp": c["file"],
+            "Trạng thái": c["status"]
+        }
         for idx, c in enumerate(cards_data)
     ])
     st.dataframe(summary_df, use_container_width=True, height=250)
 
-    # Xem trước 6 thẻ đầu tiên đã crop
     preview_items = [c for c in cards_data if c["image"] is not None][:6]
     if preview_items:
         st.write("**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn khung thẻ:**")
@@ -517,7 +515,6 @@ if not df_students.empty:
             with col:
                 st.image(item["image"], caption=f"{item['name']}\n({course_override or item['course']})", use_container_width=True)
 
-    # Nút tạo và tải file Word
     if cards_data:
         docx_bytes = build_cards_docx(cards_data, course_override=course_override)
         out_name = f"THE_HOC_VIEN_{(course_override or selected_sheet).replace(' ', '_')}.docx"

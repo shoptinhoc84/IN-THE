@@ -204,44 +204,33 @@ def detect_excel_engine(uploaded_excel):
     raise ValueError("Không nhận diện được định dạng Excel. Hãy tải file .xls hoặc .xlsx hợp lệ.")
 
 
-KNOWN_RANK_CODES = (
-    "B01", "B1", "A1", "C1", "D2", "D1", "CE", "BE",
-    "C2", "C", "D", "B", "A", "E"
-)
-RANK_PATTERN = r"(B01|B1|A1|C1|D2|D1|CE|BE|C2|C|D|B|A|E)"
-
-
 def infer_rank_course(text):
-    """Nhận diện hạng/khóa từ tên file hoặc tiêu đề Excel; mở rộng cho C, D, D1, D2."""
+    """Đọc nhãn như C1.K22.2026, B.K19.2026, B01-K19, CE.K18."""
     value = str(text or "").upper()
     value = value.replace("_", " ").replace(".", " ").replace("-", " ")
-    patterns = [
-        rf"(?<![A-Z0-9]){RANK_PATTERN}\s+K\s*(\d+)\b",
-        rf"(?<![A-Z0-9]){RANK_PATTERN}\s+(?:KHOA|KHÓA)\s*(\d+)\b",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, value)
-        if match:
-            return match.group(1), f"K{match.group(2)}"
+    match = re.search(r"(?<![A-Z0-9])(B01|C1|CE|B1|A1|B|C|D)\s+K\s*(\d+)\b", value)
+    if match:
+        return match.group(1), f"K{match.group(2)}"
+    match = re.search(r"(?<![A-Z0-9])(B01|C1|CE|B1|A1|B|C|D)\s+(?:KHOA|KHÓA)\s*(\d+)\b", value)
+    if match:
+        return match.group(1), f"K{match.group(2)}"
     return "", ""
 
 
 def extract_rank_code(value):
-    """Tách mã hạng từ ô Excel: D2, C, D, CE...; nếu Excel dùng tên lạ, cho nhập tay."""
     text = str(value or "").strip().upper()
     if not text or text.lower() == "nan":
         return ""
-    # Ưu tiên mã hạng đứng độc lập hoặc nằm sau tiền tố 'HẠNG'.
-    for code in KNOWN_RANK_CODES:
-        if re.search(rf"(?<![A-Z0-9]){re.escape(code)}(?![A-Z0-9])", text):
-            return code
-    cleaned = re.sub(r"^HẠNG(?:\s+ĐÀO TẠO)?\s*[:\-]?\s*", "", text)
-    cleaned = re.sub(r"^HANG(?:\s+DAO\s+TAO)?\s*[:\-]?\s*", "", cleaned)
-    cleaned = re.sub(r"[\s._-]+", "", cleaned)
-    # Cho phép mã mới dạng chữ/số ngắn, nhưng không lấy nhầm cả cụm mô tả.
-    if re.fullmatch(r"[A-Z]{1,3}[0-9]{0,2}", cleaned):
-        return cleaned
-    return ""
+    token = re.split(r"[.\s_-]", text, maxsplit=1)[0]
+    return token if re.fullmatch(r"(B01|C1|CE|B1|A1|B|C|D)", token) else ""
+
+
+def extract_cohort_code(value):
+    text = str(value or "").strip().upper()
+    if not text or text.lower() == "nan":
+        return ""
+    match = re.search(r"\bK\s*[-._ ]?\s*(\d+)\b", text)
+    return f"K{match.group(1)}" if match else ""
 
 
 def find_excel_title_text(raw_df):
@@ -638,62 +627,48 @@ with col1:
                     if not cohort_options and fallback_cohort:
                         cohort_options = [fallback_cohort]
 
-                st.markdown("**2️⃣ Chọn hạng và khóa học để in trên thẻ**")
-                rank_col_ui, cohort_col_ui = st.columns(2)
+                if rank_options or cohort_options:
+                    st.markdown("**2️⃣ Chọn hạng và khóa học để in trên thẻ**")
+                    rank_col_ui, cohort_col_ui = st.columns(2)
+                    with rank_col_ui:
+                        if rank_options:
+                            chosen_rank = st.selectbox(
+                                "Hạng đào tạo", rank_options, index=0,
+                                key=f"rank_{excel_file.name}_{selected_sheet}"
+                            )
+                        else:
+                            chosen_rank = st.text_input(
+                                "Hạng đào tạo", value="",
+                                key=f"rank_manual_{excel_file.name}_{selected_sheet}"
+                            ).strip().upper()
+                    with cohort_col_ui:
+                        if cohort_options:
+                            chosen_cohort = st.selectbox(
+                                "Khóa học", cohort_options, index=0,
+                                key=f"cohort_{excel_file.name}_{selected_sheet}"
+                            )
+                        else:
+                            chosen_cohort = st.text_input(
+                                "Khóa học", value="",
+                                key=f"cohort_manual_{excel_file.name}_{selected_sheet}"
+                            ).strip().upper()
 
-                # Luôn có lựa chọn nhập tay để hạng mới như D2 hoặc hạng phát sinh sau này
-                # không cần cập nhật mã nguồn.
-                rank_choices = ["— Chọn hạng —"] + rank_options + ["Khác / nhập tay"]
-                cohort_choices = ["— Chọn khóa —"] + cohort_options + ["Khác / nhập tay"]
+                    # Lọc nếu một sheet chứa nhiều hạng hoặc nhiều khóa khác nhau.
+                    if chosen_rank and df_students["Hạng_Mã"].nunique() > 1:
+                        df_students = df_students[df_students["Hạng_Mã"].eq(chosen_rank)].copy()
+                    if chosen_cohort and df_students["Khóa_Mã"].nunique() > 1:
+                        df_students = df_students[df_students["Khóa_Mã"].eq(chosen_cohort)].copy()
 
-                with rank_col_ui:
-                    rank_choice = st.selectbox(
-                        "Hạng đào tạo",
-                        rank_choices,
-                        index=1 if len(rank_options) == 1 else 0,
-                        key=f"rank_choice_{excel_file.name}_{selected_sheet}"
-                    )
-                    if rank_choice == "Khác / nhập tay":
-                        chosen_rank = st.text_input(
-                            "Nhập mã hạng", value="",
-                            placeholder="Ví dụ: D2, C, D",
-                            key=f"rank_manual_{excel_file.name}_{selected_sheet}"
-                        ).strip().upper()
-                    elif rank_choice == "— Chọn hạng —":
-                        chosen_rank = ""
-                    else:
-                        chosen_rank = rank_choice
-
-                with cohort_col_ui:
-                    cohort_choice = st.selectbox(
-                        "Khóa học",
-                        cohort_choices,
-                        index=1 if len(cohort_options) == 1 else 0,
-                        key=f"cohort_choice_{excel_file.name}_{selected_sheet}"
-                    )
-                    if cohort_choice == "Khác / nhập tay":
-                        chosen_cohort = st.text_input(
-                            "Nhập khóa học", value="",
-                            placeholder="Ví dụ: K22",
-                            key=f"cohort_manual_{excel_file.name}_{selected_sheet}"
-                        ).strip().upper()
-                    elif cohort_choice == "— Chọn khóa —":
-                        chosen_cohort = ""
-                    else:
-                        chosen_cohort = cohort_choice
-
-                # Nếu sheet có nhiều lớp, lọc theo hạng/khóa đã chọn.
-                if chosen_rank and df_students["Hạng_Mã"].nunique() > 1:
-                    df_students = df_students[df_students["Hạng_Mã"].eq(chosen_rank)].copy()
-                if chosen_cohort and df_students["Khóa_Mã"].nunique() > 1:
-                    df_students = df_students[df_students["Khóa_Mã"].eq(chosen_cohort)].copy()
-
-                if chosen_rank or chosen_cohort:
                     course_override = f"{chosen_rank}-{chosen_cohort}".strip("-")
-                    st.info(f"Nhãn sẽ in trên thẻ: **{course_override}**")
+                    st.info(f"Nhãn sẽ in trên thẻ: **{course_override or 'Chưa chọn hạng/khóa'}**")
                 else:
-                    course_override = ""
-                    st.warning("Chưa chọn hạng/khóa. Hãy chọn đúng trước khi xuất thẻ.")
+                    st.warning("Không tự nhận diện được hạng/khóa từ Excel hoặc tên file. Hãy nhập bên dưới.")
+                    rank_manual, cohort_manual = st.columns(2)
+                    with rank_manual:
+                        chosen_rank = st.text_input("Hạng đào tạo", value="", key=f"rank_manual_{excel_file.name}")
+                    with cohort_manual:
+                        chosen_cohort = st.text_input("Khóa học", value="", key=f"cohort_manual_{excel_file.name}")
+                    course_override = f"{chosen_rank.strip().upper()}-{chosen_cohort.strip().upper()}".strip("-")
             else:
                 st.error("Không tìm thấy cột Họ tên/Họ và tên trong sheet đã chọn. Hãy chọn sheet danh sách khác.")
         except Exception as exc:

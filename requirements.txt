@@ -1,7 +1,8 @@
-streamlit
-pandas
-openpyxl
-python-docx
+streamlit>=1.41.1
+pandas>=2.3.3,<4
+openpyxl>=3.1.5
+xlrd==2.0.2
+python-docx>=1.1.2
 opencv-python-headless
 pillow
-numpy
+numpy>=2.3.3,<3

@@ -425,158 +425,153 @@ def set_exact_row_height(row, height_cm: float):
     trPr.append(trHeight)
 
 def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
-    """
-    Thẻ nằm ngang 100 x 85 mm (W x H).
-    A4 bố trí 2 cột x 3 hàng, tối đa 6 thẻ/trang.
-    """
     doc = docx.Document()
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)
     sec.page_height = Cm(29.7)
-    sec.top_margin = Cm(1.1)
-    sec.bottom_margin = Cm(1.1)
-    sec.left_margin = Cm(0.35)
-    sec.right_margin = Cm(0.35)
-    sec.header_distance = Cm(0.3)
-    sec.footer_distance = Cm(0.3)
+    sec.top_margin = Cm(0.75)
+    sec.bottom_margin = Cm(0.75)
+    sec.left_margin = Cm(0.8)
+    sec.right_margin = Cm(0.8)
 
-    img_cell_w = 3.30
-    txt_cell_w = 6.70
+    img_cell_w = 3.04
+    txt_cell_w = 6.06  # Giảm tổng chiều ngang mỗi thẻ 2 mm: 9,3 cm -> 9,1 cm
     card_w = img_cell_w + txt_cell_w
-    gap_x = 0.30
-    header_h = 1.25
-    body_h = 7.25
-    gap_y = 0.30
-    pic_w = 3.05
-    pic_h = 4.575
+    gap_w = 0.80
+    body_h = 4.60
 
-    widths = [img_cell_w, txt_cell_w, gap_x, img_cell_w, txt_cell_w]
-    solid = {"sz": 6, "val": "single", "color": "000000", "space": 0}
-    none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
+    pic_w = 2.92
+    pic_h = 4.46
 
-    def style_para(p, after=0):
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        p.paragraph_format.space_before = Pt(0)
-        p.paragraph_format.space_after = Pt(after)
-        p.paragraph_format.line_spacing = 1.0
-        p.paragraph_format.keep_together = True
+    table = doc.add_table(rows=0, cols=5)
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    set_fixed_table_layout(table, [img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w])
 
-    for page_start in range(0, len(cards_data), 6):
-        if page_start:
-            doc.add_page_break()
+    b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
+    b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
 
-        page_cards = cards_data[page_start:page_start + 6]
-        table = doc.add_table(rows=0, cols=5)
-        table.alignment = WD_TABLE_ALIGNMENT.CENTER
-        table.autofit = False
-        set_fixed_table_layout(table, widths)
+    for i in range(0, len(cards_data), 2):
+        r_head = table.add_row()
+        r_body = table.add_row()
+        prevent_row_split(r_head)
+        prevent_row_split(r_body)
+        set_exact_row_height(r_head, 1.15)
+        set_exact_row_height(r_body, body_h)
 
-        for local_start in range(0, len(page_cards), 2):
-            head_row = table.add_row()
-            body_row = table.add_row()
-            prevent_row_split(head_row)
-            prevent_row_split(body_row)
-            set_exact_row_height(head_row, header_h)
-            set_exact_row_height(body_row, body_h)
+        set_cell_width_dxa(r_head.cells[2], gap_w)
+        set_cell_width_dxa(r_body.cells[2], gap_w)
+        set_cell_border(r_head.cells[2], top=b_none, bottom=b_none, left=b_none, right=b_none)
+        set_cell_border(r_body.cells[2], top=b_none, bottom=b_none, left=b_none, right=b_none)
 
-            for r in (head_row, body_row):
-                set_cell_width_dxa(r.cells[2], gap_x)
-                set_cell_border(r.cells[2], top=none, bottom=none, left=none, right=none)
+        for pair_idx, start_col in enumerate([0, 3]):
+            item_idx = i + pair_idx
+            c_h_left = r_head.cells[start_col]
+            c_h_right = r_head.cells[start_col + 1]
+            c_img = r_body.cells[start_col]
+            c_txt = r_body.cells[start_col + 1]
 
-            for slot, start_col in enumerate((0, 3)):
-                idx = local_start + slot
-                h_left = head_row.cells[start_col]
-                h_right = head_row.cells[start_col + 1]
-                image_cell = body_row.cells[start_col]
-                text_cell = body_row.cells[start_col + 1]
+            if item_idx >= len(cards_data):
+                set_cell_width_dxa(c_h_left, img_cell_w)
+                set_cell_width_dxa(c_h_right, txt_cell_w)
+                set_cell_width_dxa(c_img, img_cell_w)
+                set_cell_width_dxa(c_txt, txt_cell_w)
+                for c_empty in (c_h_left, c_h_right, c_img, c_txt):
+                    set_cell_border(c_empty, top=b_none, bottom=b_none, left=b_none, right=b_none)
+                continue
 
-                if idx >= len(page_cards):
-                    for cell, width in (
-                        (h_left, img_cell_w), (h_right, txt_cell_w),
-                        (image_cell, img_cell_w), (text_cell, txt_cell_w)
-                    ):
-                        set_cell_width_dxa(cell, width)
-                        set_cell_border(cell, top=none, bottom=none, left=none, right=none)
-                    continue
+            c_head = c_h_left.merge(c_h_right)
+            set_cell_width_dxa(c_head, card_w)
+            set_cell_width_dxa(c_img, img_cell_w)
+            set_cell_width_dxa(c_txt, txt_cell_w)
 
-                student = page_cards[idx]
-                header = h_left.merge(h_right)
-                set_cell_width_dxa(header, card_w)
-                set_cell_width_dxa(image_cell, img_cell_w)
-                set_cell_width_dxa(text_cell, txt_cell_w)
+            student = cards_data[item_idx]
+            full_name = student["name"]
+            hang_text = clean_course_label(course_override) if course_override.strip() else clean_course_label(student["course"])
 
-                # Header frame; centre name is regular weight (not bold).
-                set_cell_border(header, top=solid, left=solid, right=solid, bottom=solid)
-                set_cell_margins(header, top=10, bottom=10, left=25, right=25)
-                header.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-                p = header.paragraphs[0]
-                style_para(p)
-                r = p.add_run("TRUNG TÂM GDNN VÀ SHLX")
-                r.font.name = "Times New Roman"
-                r.font.size = Pt(10)
-                r.bold = False
-                r.add_break()
-                r = p.add_run("NGUYỄN TRÌNH")
-                r.font.name = "Times New Roman"
-                r.font.size = Pt(10)
-                r.bold = False
+            set_cell_border(c_head, top=b_solid, left=b_solid, right=b_solid, bottom=b_solid)
+            set_cell_margins(c_head, top=20, bottom=20, left=40, right=40)
+            c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
-                # Body border and vertical separator.
-                set_cell_border(image_cell, left=solid, right=solid, bottom=solid)
-                set_cell_margins(image_cell, top=35, bottom=35, left=35, right=35)
-                image_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-                p_img = image_cell.paragraphs[0]
-                style_para(p_img)
-                if student.get("image") is not None:
-                    img_buf = io.BytesIO()
-                    student["image"].convert("RGB").save(img_buf, format="JPEG", quality=94)
-                    img_buf.seek(0)
-                    p_img.add_run().add_picture(img_buf, width=Cm(pic_w), height=Cm(pic_h))
-                else:
-                    r = p_img.add_run("(Chưa có ảnh)")
-                    r.font.name = "Times New Roman"
-                    r.font.size = Pt(9)
-                    r.italic = True
+            p1 = c_head.paragraphs[0]
+            p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p1.paragraph_format.space_before = Pt(0)
+            p1.paragraph_format.space_after = Pt(1)
+            p1.paragraph_format.line_spacing = 1.05
+            r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
+            r1.font.name = "Times New Roman"
+            r1.font.size = Pt(10.5)
+            r1.bold = True
 
-                set_cell_border(text_cell, right=solid, bottom=solid)
-                set_cell_margins(text_cell, top=45, bottom=45, left=55, right=55)
-                text_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            p2 = c_head.add_paragraph()
+            p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p2.paragraph_format.space_before = Pt(0)
+            p2.paragraph_format.space_after = Pt(0)
+            p2.paragraph_format.line_spacing = 1.05
+            r2 = p2.add_run("NGUYỄN TRÌNH")
+            r2.font.name = "Times New Roman"
+            r2.font.size = Pt(10.5)
+            r2.bold = True
 
-                full_name = str(student.get("name", "")).strip().upper()
-                raw_course = course_override.strip() if course_override.strip() else str(student.get("course", ""))
-                hang_text = clean_course_label(raw_course)
+            set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
+            set_cell_margins(c_img, top=25, bottom=25, left=25, right=25)
+            c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
-                p1 = text_cell.paragraphs[0]
-                style_para(p1, after=8)
-                r = p1.add_run("HỌC VIÊN TẬP LÁI XE")
-                r.font.name = "Times New Roman"
-                r.font.size = Pt(14)
-                r.bold = True
+            p_img = c_img.paragraphs[0]
+            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_img.paragraph_format.space_before = Pt(0)
+            p_img.paragraph_format.space_after = Pt(0)
+            p_img.paragraph_format.line_spacing = 1.0
+            if student["image"] is not None:
+                img_buf = io.BytesIO()
+                student["image"].save(img_buf, format="PNG")
+                img_buf.seek(0)
+                p_img.add_run().add_picture(img_buf, width=Cm(pic_w), height=Cm(pic_h))
+            else:
+                r_noimg = p_img.add_run("(Chưa có ảnh)")
+                r_noimg.font.size = Pt(9)
+                r_noimg.italic = True
 
-                p2 = text_cell.add_paragraph()
-                style_para(p2, after=8)
-                name_size = 15 if len(full_name) <= 18 else (13 if len(full_name) <= 24 else 11.5)
-                r = p2.add_run(full_name)
-                r.font.name = "Times New Roman"
-                r.font.size = Pt(name_size)
-                r.bold = True
-                r.font.color.rgb = RGBColor(0, 0, 0)
+            set_cell_border(c_txt, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
+            set_cell_margins(c_txt, top=40, bottom=40, left=50, right=50)
+            c_txt.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
-                p3 = text_cell.add_paragraph()
-                style_para(p3)
-                hang_full = f"TẬP LÁI XE HẠNG: {hang_text}".strip()
-                r = p3.add_run(hang_full)
-                r.font.name = "Times New Roman"
-                r.font.size = Pt(12 if len(hang_full) <= 25 else 10.5)
-                r.bold = True
+            p_t1 = c_txt.paragraphs[0]
+            p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_t1.paragraph_format.space_before = Pt(0)
+            p_t1.paragraph_format.space_after = Pt(8)
+            rt1 = p_t1.add_run("HỌC VIÊN TẬP LÁI XE")
+            rt1.font.name = "Times New Roman"
+            rt1.font.size = Pt(13.5)
+            rt1.bold = True
 
-            if local_start + 2 < len(page_cards):
-                gap_row = table.add_row()
-                set_exact_row_height(gap_row, gap_y)
-                prevent_row_split(gap_row)
-                for col, cell in enumerate(gap_row.cells):
-                    set_cell_width_dxa(cell, widths[col])
-                    set_cell_border(cell, top=none, bottom=none, left=none, right=none)
+            name_font_pt = 15.0 if len(full_name) <= 17 else (13.0 if len(full_name) <= 22 else 11.5)
+            p_t2 = c_txt.add_paragraph()
+            p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_t2.paragraph_format.space_before = Pt(0)
+            p_t2.paragraph_format.space_after = Pt(8)
+            rt2 = p_t2.add_run(full_name)
+            rt2.font.name = "Times New Roman"
+            rt2.font.size = Pt(name_font_pt)
+            rt2.bold = True
+            rt2.font.color.rgb = RGBColor(0, 0, 0)
+
+            hang_full = f"TẬP LÁI XE HẠNG: {hang_text}"
+            hang_font_pt = 12.5 if len(hang_full) <= 23 else 11.0
+            p_t3 = c_txt.add_paragraph()
+            p_t3.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_t3.paragraph_format.space_before = Pt(0)
+            p_t3.paragraph_format.space_after = Pt(0)
+            rt3 = p_t3.add_run(hang_full)
+            rt3.font.name = "Times New Roman"
+            rt3.font.size = Pt(hang_font_pt)
+            rt3.bold = True
+
+        r_gap = table.add_row()
+        set_exact_row_height(r_gap, 0.28)
+        for col_i, w_val in enumerate([img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w]):
+            set_cell_width_dxa(r_gap.cells[col_i], w_val)
+            set_cell_border(r_gap.cells[col_i], top=b_none, bottom=b_none, left=b_none, right=b_none)
 
     out = io.BytesIO()
     doc.save(out)
@@ -587,7 +582,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
 # 5. GIAO DIỆN STREAMLIT
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Thẻ đứng 60 × 90 mm theo giấy lót túi nhựa • A4 bố trí 9 thẻ/trang • Chỉnh ảnh riêng từng học viên")
+st.caption("Đọc Excel .xls/.xlsx • Chọn hạng và khóa học • Ghép ảnh theo tên • Tự chỉnh ảnh xéo")
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
@@ -727,8 +722,8 @@ if not df_students.empty:
             raw_filename, raw_pil = matched_entry
             cropped_pil = auto_straighten_and_crop(
                 raw_pil,
-                target_w_px=600,
-                target_h_px=900,
+                target_w_px=584,
+                target_h_px=892,
                 auto_trim_scan=auto_trim,
                 face_center=face_center
             )
@@ -785,4 +780,3 @@ if not df_students.empty:
             type="primary",
             use_container_width=True
         )
-        st.caption("Kích thước mỗi thẻ: 100 × 85 mm (nằm ngang); A4 bố trí 2 cột × 3 hàng, tối đa 6 thẻ/trang. Khi in chọn Actual Size / 100%, tắt Fit to page.")

@@ -755,7 +755,7 @@ if image_entries:
 if not df_students.empty:
     st.divider()
     st.subheader("4️⃣ Đối chiếu ảnh với học viên – kiểm tra trước khi xuất thẻ")
-    st.caption("Ghép tự động khi tên khớp duy nhất. Tên gần giống chỉ là gợi ý, cần người dùng xác nhận; ảnh không rõ ràng sẽ không tự gán.")
+    st.caption("Tự ghép tên chính xác và tên gần đúng có độ tin cậy cao (từ 82%, cách biệt tối thiểu 6% với ứng viên kế tiếp). Chỉ những trường hợp mơ hồ mới cần chọn thủ công.")
 
     image_labels = {
         entry["id"]: f'{entry["name"]}  [{entry["path"]}]'
@@ -764,50 +764,101 @@ if not df_students.empty:
     image_ids = [entry["id"] for entry in image_entries]
     entry_by_id = {entry["id"]: entry for entry in image_entries}
 
-    # Gợi ý ghép ảnh theo tên chuẩn hóa, không dùng thứ tự.
-    suggestions = []
-    for row_idx, row in df_students.reset_index(drop=True).iterrows():
+    # Tự ghép hai lượt: tên chính xác trước, sau đó ghép gần đúng có độ tin cậy cao.
+    # Mỗi file ảnh chỉ được tự gán cho tối đa một học viên.
+    student_rows = list(df_students.reset_index(drop=True).iterrows())
+    match_records = []
+    claimed_image_ids = set()
+
+    # Lượt 1: khớp tên chính xác duy nhất.
+    for row_idx, row in student_rows:
         student_name = str(row["Họ và tên"])
         student_key = image_match_key(student_name)
         exact = [e for e in image_entries if e["key"] == student_key and student_key]
-        if len(exact) == 1:
-            suggested_id, score, match_type = exact[0]["id"], 1.0, "Khớp chính xác"
+        if len(exact) == 1 and exact[0]["id"] not in claimed_image_ids:
+            entry = exact[0]
+            claimed_image_ids.add(entry["id"])
+            match_records.append({
+                "row_idx": row_idx, "name": student_name,
+                "course": str(row.get("Hạng_Khóa", "")),
+                "suggested_id": entry["id"], "score": 1.0,
+                "match_type": "Tự ghép chính xác"
+            })
         elif len(exact) > 1:
-            suggested_id, score, match_type = "", 1.0, "Có nhiều ảnh cùng tên"
+            match_records.append({
+                "row_idx": row_idx, "name": student_name,
+                "course": str(row.get("Hạng_Khóa", "")),
+                "suggested_id": "", "score": 1.0,
+                "match_type": "Có nhiều ảnh cùng tên – cần kiểm tra"
+            })
         else:
-            scored = sorted(
-                [(similarity_score(student_name, e["name"]), e) for e in image_entries],
-                key=lambda x: x[0], reverse=True
-            )
-            if scored and scored[0][0] >= 0.70:
-                # Không tự gán tên gần giống: chỉ hiển thị làm gợi ý.
-                suggested_id, score, match_type = scored[0][1]["id"], scored[0][0], "Gợi ý tên gần giống – cần xác nhận"
-            else:
-                suggested_id, score, match_type = "", (scored[0][0] if scored else 0), "Chưa tìm thấy ảnh phù hợp"
+            match_records.append({
+                "row_idx": row_idx, "name": student_name,
+                "course": str(row.get("Hạng_Khóa", "")),
+                "suggested_id": "", "score": 0.0,
+                "match_type": "Chưa tìm thấy ảnh phù hợp"
+            })
 
-        state_key = f"photo_match_{selected_sheet}_{row_idx}_{student_key}"
+    # Lượt 2: chấm điểm tên gần đúng cho những học viên chưa có ảnh chính xác.
+    # Ngưỡng 82% và cách biệt tối thiểu 6 điểm % so với ứng viên thứ hai.
+    fuzzy_candidates = []
+    for rec in match_records:
+        if rec["suggested_id"] or "nhiều ảnh" in rec["match_type"]:
+            continue
+        scored = sorted(
+            [(similarity_score(rec["name"], e["name"]), e) for e in image_entries],
+            key=lambda x: x[0], reverse=True
+        )
+        if scored:
+            best_score, best_entry = scored[0]
+            second_score = scored[1][0] if len(scored) > 1 else 0.0
+            rec["score"] = best_score
+            rec["suggested_id"] = best_entry["id"] if best_score >= 0.70 else ""
+            rec["match_type"] = (
+                "Gợi ý gần giống – cần xác nhận"
+                if best_score >= 0.70 else "Chưa tìm thấy ảnh phù hợp"
+            )
+            if best_score >= 0.82 and (best_score - second_score) >= 0.06:
+                fuzzy_candidates.append((best_score, best_score - second_score, rec, best_entry))
+        else:
+            rec["score"] = 0.0
+            rec["match_type"] = "Chưa tìm thấy ảnh phù hợp"
+
+    # Ưu tiên cặp có điểm cao nhất; không gán một ảnh cho hai học viên.
+    fuzzy_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    for score, margin, rec, entry in fuzzy_candidates:
+        if not rec["suggested_id"] or rec["suggested_id"] != entry["id"]:
+            continue
+        if entry["id"] in claimed_image_ids:
+            rec["suggested_id"] = ""
+            rec["match_type"] = "Ảnh phù hợp đã được gán cho học viên khác – cần kiểm tra"
+            continue
+        rec["suggested_id"] = entry["id"]
+        rec["match_type"] = "Tự ghép gần đúng (độ tin cậy cao)"
+        claimed_image_ids.add(entry["id"])
+
+    suggestions = []
+    for rec in match_records:
+        row_idx = rec["row_idx"]
+        student_key = image_match_key(rec["name"])
+        state_key = f"photo_match_v2_{selected_sheet}_{row_idx}_{student_key}"
         if state_key not in st.session_state:
-            # Chỉ tự chọn nếu tên khớp chính xác và duy nhất.
-            st.session_state[state_key] = suggested_id if match_type == "Khớp chính xác" else ""
+            # Tự gán cả tên chính xác và tên gần đúng có độ tin cậy cao.
+            st.session_state[state_key] = rec["suggested_id"]
         suggestions.append({
-            "row_idx": row_idx,
-            "name": student_name,
-            "course": str(row.get("Hạng_Khóa", "")),
-            "suggested_id": suggested_id,
-            "score": score,
-            "match_type": match_type,
+            **rec,
             "state_key": state_key
         })
 
-    exact_n = sum(x["match_type"] == "Khớp chính xác" for x in suggestions)
+    exact_n = sum(x["match_type"] == "Tự ghép chính xác" for x in suggestions)
     near_n = sum("Gợi ý tên gần giống" in x["match_type"] for x in suggestions)
     ambiguous_n = sum(x["match_type"] == "Có nhiều ảnh cùng tên" for x in suggestions)
     no_suggestion_n = sum(x["match_type"] == "Chưa tìm thấy ảnh phù hợp" for x in suggestions)
 
     st.write("**Tóm tắt nhận diện ban đầu**")
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Khớp chính xác", exact_n)
-    m2.metric("Tên gần giống", near_n)
+    m1.metric("Tự ghép chính xác", exact_n)
+    m2.metric("Cần xác nhận", near_n)
     m3.metric("Tên/ảnh trùng", ambiguous_n)
     m4.metric("Chưa tìm thấy", no_suggestion_n)
 
@@ -831,9 +882,9 @@ if not df_students.empty:
 
     for item in suggestions:
         current_id = st.session_state.get(item["state_key"], "")
-        if filter_choice == "Chỉ ảnh cần kiểm tra/chưa gán" and current_id and item["match_type"] == "Khớp chính xác":
+        if filter_choice == "Chỉ ảnh cần kiểm tra/chưa gán" and current_id and item["match_type"].startswith("Tự ghép"):
             continue
-        if filter_choice == "Chỉ đã khớp chính xác" and not (current_id and item["match_type"] == "Khớp chính xác"):
+        if filter_choice == "Chỉ đã khớp chính xác" and not (current_id and item["match_type"].startswith("Tự ghép")):
             continue
 
         with st.container(border=True):
@@ -861,10 +912,10 @@ if not df_students.empty:
                 )
                 st.session_state[item["state_key"]] = selected_id
                 if selected_id:
-                    if item["match_type"] != "Khớp chính xác" or selected_id != item["suggested_id"]:
+                    if not item["match_type"].startswith("Tự ghép") or selected_id != item["suggested_id"]:
                         st.success(f"Đã chọn: {entry_by_id[selected_id]['name']}")
                     else:
-                        st.success(f"Đã ghép chính xác: {entry_by_id[selected_id]['name']}")
+                        st.success(f"Đã tự ghép: {entry_by_id[selected_id]['name']}")
                 else:
                     st.warning("Chưa gán ảnh – học viên này sẽ không có ảnh khi xuất nếu bật chế độ chỉ xuất người đã có ảnh.")
 

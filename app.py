@@ -106,20 +106,8 @@ def auto_straighten_and_crop(
         found = detect_inner_photo_rect(img)
         if found is not None:
             c, (x, y, bw, bh) = found
-            rect = cv2.minAreaRect(c)
-            (_, _), (rw, rh), angle = rect
-            skew = angle if rw < rh else angle + 90
-            if skew > 45:
-                skew -= 90
-            elif skew < -45:
-                skew += 90
-
-            if 0.3 <= abs(skew) <= 25.0:
-                img = rotate_image_white_bg(img, skew)
-                found2 = detect_inner_photo_rect(img)
-                if found2 is not None:
-                    _, (x, y, bw, bh) = found2
-
+            # Chỉ lấy vùng ảnh bên trong khung scan; tuyệt đối không xoay/nắn ảnh.
+            # Giữ nguyên chiều đứng tự nhiên của ảnh gốc.
             pad_x = int(bw * 0.04)
             pad_y = int(bh * 0.04)
             x1 = max(0, x + pad_x)
@@ -453,6 +441,8 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
 
     for i in range(0, len(cards_data), 2):
         r_head = table.add_row()
+        # Mỗi trang Word tối đa 8 học viên (4 cặp thẻ).
+        page_break_before = (i > 0 and i % 8 == 0)
         r_body = table.add_row()
         prevent_row_split(r_head)
         prevent_row_split(r_body)
@@ -494,6 +484,8 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
             p1 = c_head.paragraphs[0]
+            if page_break_before:
+                p1._p.get_or_add_pPr().append(OxmlElement("w:pageBreakBefore"))
             p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p1.paragraph_format.space_before = Pt(0)
             p1.paragraph_format.space_after = Pt(1)
@@ -582,11 +574,11 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
 # 5. GIAO DIỆN STREAMLIT
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Đọc Excel .xls/.xlsx • Chọn hạng và khóa học • Ghép ảnh theo tên • Tự chỉnh ảnh xéo")
+st.caption("Đọc Excel .xls/.xlsx • Chọn hạng và khóa học • Ghép ảnh theo tên • Chỉ crop ảnh, không xoay")
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
-    auto_trim = st.checkbox("Tự động cắt viền scan & xoay thẳng ảnh xéo", value=True)
+    auto_trim = st.checkbox("Tự động crop viền ảnh scan (không xoay ảnh)", value=True)
     face_center = st.checkbox("Tự động nhận diện khuôn mặt để căn chuẩn", value=True)
     only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
 
@@ -684,6 +676,7 @@ with col2:
 
 image_dict_exact = {}
 image_dict_no_accent = {}
+image_files_all = []
 
 if uploaded_files:
     for uf in uploaded_files:
@@ -696,11 +689,13 @@ if uploaded_files:
                         pil = Image.open(io.BytesIO(z.read(zname)))
                         image_dict_exact[norm] = (base_name, pil)
                         image_dict_no_accent[remove_accents(norm)] = (base_name, pil)
+                        image_files_all.append((base_name, pil, norm))
         else:
             norm = normalize_name(uf.name)
             pil = Image.open(uf)
             image_dict_exact[norm] = (uf.name, pil)
             image_dict_no_accent[remove_accents(norm)] = (uf.name, pil)
+            image_files_all.append((uf.name, pil, norm))
 
     st.info(f"📸 Đã nạp **{len(image_dict_exact)}** ảnh học viên sẵn sàng ghép tự động.")
 
@@ -710,13 +705,42 @@ if not df_students.empty:
 
     cards_data = []
     matched_count = 0
+    normalized_students = df_students["Họ và tên"].apply(normalize_name)
+    duplicate_names = set(normalized_students[normalized_students.duplicated(keep=False)].tolist())
+    used_duplicate_image_names = set()
 
-    for _, row in df_students.iterrows():
+    for student_idx, (_, row) in enumerate(df_students.iterrows()):
         st_name = row["Họ và tên"]
         st_course = row["Hạng_Khóa"]
         norm_st = normalize_name(st_name)
 
         matched_entry = image_dict_exact.get(norm_st) or image_dict_no_accent.get(remove_accents(norm_st))
+
+        # Học viên trùng họ tên: không tự lấy một ảnh gán cho nhiều người.
+        # Hiện danh sách ảnh để người dùng chọn đúng ảnh cho từng dòng.
+        if norm_st in duplicate_names:
+            available = [
+                item for item in image_files_all
+                if item[0] not in used_duplicate_image_names
+                and (item[2] == norm_st or remove_accents(item[2]) == remove_accents(norm_st))
+            ]
+            st.warning(f"Trùng họ tên: {st_name}. Vui lòng chọn đúng ảnh cho học viên ở dòng Excel này.")
+            options = ["— Chưa xác nhận ảnh —"] + [item[0] for item in available]
+            selected_photo = st.selectbox(
+                f"Chọn ảnh cho {st_name} (dòng {student_idx + 1})",
+                options,
+                key=f"duplicate_photo_{student_idx}_{norm_st}"
+            )
+            if selected_photo != "— Chưa xác nhận ảnh —":
+                selected_item = next((item for item in available if item[0] == selected_photo), None)
+                if selected_item:
+                    matched_entry = (selected_item[0], selected_item[1])
+                    used_duplicate_image_names.add(selected_item[0])
+                else:
+                    matched_entry = None
+            else:
+                matched_entry = None
+
         if matched_entry:
             matched_count += 1
             raw_filename, raw_pil = matched_entry
@@ -763,7 +787,7 @@ if not df_students.empty:
 
     preview_items = [c for c in cards_data if c["image"] is not None][:6]
     if preview_items:
-        st.write("**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn khung thẻ:**")
+        st.write("**Xem trước ảnh sau khi crop chuẩn khung thẻ (giữ nguyên chiều ảnh gốc):**")
         cols = st.columns(len(preview_items))
         for col, item in zip(cols, preview_items):
             with col:

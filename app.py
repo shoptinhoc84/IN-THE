@@ -2,14 +2,12 @@ import io
 import os
 import re
 import unicodedata
-from difflib import SequenceMatcher
 import zipfile
-import tempfile
 import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageOps
+from PIL import Image
 import docx
 from docx.shared import Cm, Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -679,404 +677,99 @@ with col1:
 with col2:
     st.subheader("3️⃣ Tải thư mục ảnh học viên")
     uploaded_files = st.file_uploader(
-        "Chọn ảnh JPG/PNG/WEBP, file ZIP hoặc RAR chứa thư mục ảnh",
-        type=["jpg", "jpeg", "png", "webp", "zip", "rar"],
+        "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP nén thư mục ảnh",
+        type=["jpg", "jpeg", "png", "webp", "zip"],
         accept_multiple_files=True
     )
 
-# ==========================================
-# 6. GHÉP ẢNH THEO TÊN + GỢI Ý GẦN ĐÚNG + SỬA THỦ CÔNG
-# ==========================================
-image_entries = []
-
-def image_match_key(value):
-    """Chuẩn hóa tên file/họ tên: bỏ số thứ tự, dấu tiếng Việt và ký tự thừa."""
-    base = os.path.basename(str(value).replace("\\", "/"))
-    base = normalize_name(base)
-    base = remove_accents(base)
-    base = re.sub(r"[^A-Z0-9 ]+", " ", base)
-    return re.sub(r"\s+", " ", base).strip()
-
-def similarity_score(a, b):
-    """Điểm gần đúng theo chuỗi và thứ tự từ; chỉ dùng làm gợi ý."""
-    aa, bb = image_match_key(a), image_match_key(b)
-    if not aa or not bb:
-        return 0.0
-    direct = SequenceMatcher(None, aa, bb).ratio()
-    token = SequenceMatcher(None, " ".join(sorted(aa.split())),
-                            " ".join(sorted(bb.split()))).ratio()
-    return max(direct, token)
-
-def add_image_entry(display_name, raw_bytes, archive_path=None):
-    """Đọc ảnh từ bytes, lưu tên file gốc để ghép theo tên học viên."""
-    try:
-        pil = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        image_entries.append({
-            "id": f"img_{len(image_entries)}",
-            "name": os.path.basename(str(display_name).replace("\\", "/")),
-            "path": archive_path or display_name,
-            "pil": pil.copy(),
-            "key": image_match_key(os.path.basename(str(display_name).replace("\\", "/")))
-        })
-        return True
-    except Exception:
-        return False
+image_dict_exact = {}
+image_dict_no_accent = {}
 
 if uploaded_files:
-    seen_uploads = set()
     for uf in uploaded_files:
-        filename = uf.name.lower()
-        raw_upload = uf.getvalue()
+        if uf.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(uf) as z:
+                for zname in z.namelist():
+                    if zname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and not os.path.basename(zname).startswith("."):
+                        base_name = os.path.basename(zname)
+                        norm = normalize_name(base_name)
+                        pil = Image.open(io.BytesIO(z.read(zname)))
+                        image_dict_exact[norm] = (base_name, pil)
+                        image_dict_no_accent[remove_accents(norm)] = (base_name, pil)
+        else:
+            norm = normalize_name(uf.name)
+            pil = Image.open(uf)
+            image_dict_exact[norm] = (uf.name, pil)
+            image_dict_no_accent[remove_accents(norm)] = (uf.name, pil)
 
-        if filename.endswith(".zip"):
-            try:
-                with zipfile.ZipFile(io.BytesIO(raw_upload)) as z:
-                    for zname in z.namelist():
-                        if zname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and not os.path.basename(zname).startswith("."):
-                            try:
-                                raw = z.read(zname)
-                                display_name = os.path.basename(zname.replace("\\", "/"))
-                                identity = (display_name.casefold(), len(raw), hash(raw[:2048]))
-                                if identity in seen_uploads:
-                                    continue
-                                seen_uploads.add(identity)
-                                if not add_image_entry(display_name, raw, zname):
-                                    st.warning(f"Không đọc được ảnh trong ZIP: {zname}")
-                            except Exception:
-                                st.warning(f"Không đọc được ảnh trong ZIP: {zname}")
-            except zipfile.BadZipFile:
-                st.error(f"File ZIP bị lỗi: {uf.name}")
-
-        elif filename.endswith(".rar"):
-            try:
-                # libarchive-c đọc được RAR5; cần khai báo libarchive-c trong requirements
-                # và libarchive-dev trong packages.txt của Streamlit Cloud.
-                import libarchive
-                with tempfile.NamedTemporaryFile(suffix=".rar") as tmp_rar:
-                    tmp_rar.write(raw_upload)
-                    tmp_rar.flush()
-                    with libarchive.file_reader(tmp_rar.name) as archive:
-                        for entry in archive:
-                            archive_name = str(entry.pathname).replace("\\", "/")
-                            if not archive_name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                                continue
-                            display_name = os.path.basename(archive_name)
-                            try:
-                                raw = b"".join(entry.get_blocks())
-                                identity = (display_name.casefold(), len(raw), hash(raw[:2048]))
-                                if identity in seen_uploads:
-                                    continue
-                                seen_uploads.add(identity)
-                                if not add_image_entry(display_name, raw, archive_name):
-                                    st.warning(f"Không đọc được ảnh trong RAR: {archive_name}")
-                            except Exception:
-                                st.warning(f"Không giải nén được ảnh trong RAR: {archive_name}")
-            except ImportError:
-                st.error(
-                    "Ứng dụng chưa cài thư viện đọc RAR. Hãy thêm `libarchive-c` vào requirements.txt "
-                    "và `libarchive-dev` vào packages.txt, sau đó khởi động lại ứng dụng."
-                )
-            except Exception as exc:
-                st.error(f"Không đọc được file RAR {uf.name}: {exc}")
-
-        elif filename.endswith((".jpg", ".jpeg", ".png", ".webp")):
-            identity = (uf.name.casefold(), len(raw_upload), hash(raw_upload[:2048]))
-            if identity not in seen_uploads:
-                seen_uploads.add(identity)
-                if not add_image_entry(uf.name, raw_upload):
-                    st.warning(f"Không đọc được ảnh: {uf.name}")
-
-if image_entries:
-    st.info(f"📸 Đã đọc được **{len(image_entries)}** ảnh. Có thể tải trực tiếp ZIP/RAR; thứ tự ảnh không ảnh hưởng ghép tên.")
-elif uploaded_files:
-    st.error("Đã tải file nhưng chưa đọc được ảnh nào. Nếu là RAR, kiểm tra libarchive-c và libarchive-dev đã được cài; nếu là ZIP, kiểm tra file nén có ảnh JPG/PNG/WEBP bên trong.")
+    st.info(f"📸 Đã nạp **{len(image_dict_exact)}** ảnh học viên sẵn sàng ghép tự động.")
 
 if not df_students.empty:
     st.divider()
-    st.subheader("4️⃣ Đối chiếu ảnh với học viên – kiểm tra trước khi xuất thẻ")
-    st.caption("Tự ghép tên chính xác; tự sửa lỗi gõ nhỏ khi các từ còn lại khớp. Trường hợp trùng tên hoặc khác biệt có thể đổi nghĩa sẽ được đưa ra xác nhận.")
+    st.subheader("4️⃣ Kiểm tra ghép ảnh & Xuất file Word in thẻ")
 
-    image_labels = {
-        entry["id"]: f'{entry["name"]}  [{entry["path"]}]'
-        for entry in image_entries
-    }
-    image_ids = [entry["id"] for entry in image_entries]
-    entry_by_id = {entry["id"]: entry for entry in image_entries}
-
-    # Tự ghép theo tên chính xác, sau đó chỉ tự sửa lỗi gõ rất nhỏ.
-    # Không ghép mơ hồ khi có nhiều học viên/ảnh trùng tên.
-    student_rows = list(df_students.reset_index(drop=True).iterrows())
-    student_key_counts = {}
-    for _, row in student_rows:
-        k = image_match_key(str(row["Họ và tên"]))
-        student_key_counts[k] = student_key_counts.get(k, 0) + 1
-
-    images_by_key = {}
-    for entry in image_entries:
-        images_by_key.setdefault(entry["key"], []).append(entry)
-
-    match_records = []
-    claimed_image_ids = set()
-    blocked_image_ids = set()
-
-    # Lượt 1: ghép chính xác nếu chỉ có duy nhất một học viên và một ảnh cùng tên.
-    for row_idx, row in student_rows:
-        student_name = str(row["Họ và tên"])
-        student_key = image_match_key(student_name)
-        exact_images = images_by_key.get(student_key, []) if student_key else []
-
-        rec = {
-            "row_idx": row_idx,
-            "name": student_name,
-            "course": str(row.get("Hạng_Khóa", "")),
-            "suggested_id": "",
-            "score": 0.0,
-            "match_type": "Chưa tìm thấy ảnh phù hợp"
-        }
-
-        if exact_images:
-            if len(exact_images) == 1 and student_key_counts.get(student_key, 0) == 1:
-                entry = exact_images[0]
-                rec["suggested_id"] = entry["id"]
-                rec["score"] = 1.0
-                rec["match_type"] = "Tự ghép chính xác"
-                claimed_image_ids.add(entry["id"])
-            else:
-                rec["score"] = 1.0
-                rec["suggested_id"] = exact_images[0]["id"]
-                rec["match_type"] = "Tên hoặc ảnh trùng – cần kiểm tra"
-                blocked_image_ids.update(e["id"] for e in exact_images)
-
-        match_records.append(rec)
-
-    def safe_single_token_typo(student_name, photo_name):
-        """Chỉ tự ghép nếu cùng số từ, mọi từ trùng trừ tối đa một lỗi gõ nhẹ."""
-        a = image_match_key(student_name).split()
-        b = image_match_key(photo_name).split()
-        if len(a) != len(b) or len(a) < 2:
-            return False
-        token_scores = [SequenceMatcher(None, x, y).ratio() for x, y in zip(a, b)]
-        exact_tokens = sum(x == y for x, y in zip(a, b))
-        changed_scores = [score for x, y, score in zip(a, b, token_scores) if x != y]
-        return (
-            exact_tokens >= len(a) - 1
-            and len(changed_scores) <= 1
-            and (not changed_scores or changed_scores[0] >= 0.65)
-        )
-
-    # Lượt 2: tìm ứng viên gần giống. Chỉ tự ghép nếu một từ có lỗi gõ nhỏ,
-    # các từ còn lại trùng hoàn toàn và ứng viên tốt nhất cách biệt rõ ràng.
-    fuzzy_candidates = []
-    for rec in match_records:
-        if rec["suggested_id"] or "trùng" in rec["match_type"].lower():
-            continue
-
-        candidates = [
-            e for e in image_entries
-            if e["id"] not in claimed_image_ids and e["id"] not in blocked_image_ids
-        ]
-        scored = sorted(
-            [(similarity_score(rec["name"], e["name"]), e) for e in candidates],
-            key=lambda x: x[0], reverse=True
-        )
-
-        if not scored:
-            continue
-
-        best_score, best_entry = scored[0]
-        second_score = scored[1][0] if len(scored) > 1 else 0.0
-        rec["score"] = best_score
-
-        if best_score >= 0.70:
-            rec["suggested_id"] = best_entry["id"]
-            rec["match_type"] = "Gợi ý gần giống – cần xác nhận"
-
-        if (
-            best_score >= 0.82
-            and (best_score - second_score) >= 0.06
-            and safe_single_token_typo(rec["name"], best_entry["name"])
-        ):
-            fuzzy_candidates.append((best_score, best_score - second_score, rec, best_entry))
-
-    # Mỗi ảnh chỉ được tự gán cho một học viên.
-    fuzzy_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    for score, margin, rec, entry in fuzzy_candidates:
-        if entry["id"] in claimed_image_ids:
-            rec["suggested_id"] = ""
-            rec["match_type"] = "Ảnh ứng viên đã được gán cho người khác – cần kiểm tra"
-            continue
-        rec["suggested_id"] = entry["id"]
-        rec["score"] = score
-        rec["match_type"] = "Tự ghép gần đúng – lỗi gõ nhẹ"
-        claimed_image_ids.add(entry["id"])
-
-    suggestions = []
-    for rec in match_records:
-        row_idx = rec["row_idx"]
-        student_key = image_match_key(rec["name"])
-        state_key = f"photo_match_v4_{selected_sheet}_{row_idx}_{student_key}"
-        if state_key not in st.session_state:
-            st.session_state[state_key] = (
-                rec["suggested_id"]
-                if rec["match_type"].startswith("Tự ghép")
-                else ""
-            )
-        suggestions.append({**rec, "state_key": state_key})
-
-    exact_n = sum(x["match_type"] == "Tự ghép chính xác" for x in suggestions)
-    near_n = sum("Gợi ý gần giống" in x["match_type"] or "ứng viên" in x["match_type"].lower() for x in suggestions)
-    ambiguous_n = sum("trùng" in x["match_type"].lower() for x in suggestions)
-    no_suggestion_n = sum("Chưa tìm thấy" in x["match_type"] for x in suggestions)
-
-    st.write("**Tóm tắt nhận diện ban đầu**")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Tự ghép chính xác", exact_n)
-    m2.metric("Cần xác nhận", near_n)
-    m3.metric("Tên/ảnh trùng", ambiguous_n)
-    m4.metric("Chưa tìm thấy", no_suggestion_n)
-
-    if image_entries:
-        with st.expander("📷 Xem danh sách ảnh đã tải lên", expanded=False):
-            st.caption("Danh sách này giúp tìm ảnh đúng khi cần gán thủ công.")
-            gallery_cols = st.columns(6)
-            for idx, entry in enumerate(image_entries):
-                with gallery_cols[idx % 6]:
-                    st.image(entry["pil"], caption=entry["name"], use_container_width=True)
-
-    st.markdown("### Bảng kiểm tra và gán ảnh")
-    auto_assignable = [
-        x for x in suggestions
-        if x["match_type"].startswith("Tự ghép")
-        and x["suggested_id"] in entry_by_id
-    ]
-    if auto_assignable:
-        if st.button(
-            f"⚡ ÁP DỤNG {len(auto_assignable)} ẢNH TỰ GHÉP AN TOÀN",
-            type="primary",
-            use_container_width=True,
-            key=f"apply_auto_matches_v4_{selected_sheet}"
-        ):
-            for x in auto_assignable:
-                st.session_state[x["state_key"]] = x["suggested_id"]
-                widget_key = f"select_v4_{x['state_key']}"
-                st.session_state[widget_key] = x["suggested_id"]
-            st.success(f"Đã áp dụng {len(auto_assignable)} ảnh tự ghép. Kiểm tra các trường hợp trùng/gần giống trước khi tải thẻ.")
-            st.rerun()
-    st.caption("Ảnh có nhãn “Tự ghép chính xác” hoặc “Tự ghép gần đúng – lỗi gõ nhẹ” sẽ được tự gán. Ảnh trùng tên hoặc chỉ là gợi ý gần giống vẫn cần xác nhận để tránh nhầm người.")
-    st.caption("Mỗi học viên có thể chọn ảnh khác bằng danh sách. Chọn “Chưa gán ảnh” nếu chưa xác định được; không nên đoán ảnh.")
-
-    filter_choice = st.radio(
-        "Lọc học viên cần kiểm tra",
-        ["Tất cả", "Chỉ ảnh cần kiểm tra/chưa gán", "Chỉ ảnh đã tự ghép"],
-        horizontal=True,
-        key=f"match_filter_{selected_sheet}"
-    )
-
-    for item in suggestions:
-        current_id = st.session_state.get(item["state_key"], "")
-        if filter_choice == "Chỉ ảnh cần kiểm tra/chưa gán" and current_id and item["match_type"].startswith("Tự ghép"):
-            continue
-        if filter_choice == "Chỉ ảnh đã tự ghép" and not (current_id and item["match_type"].startswith("Tự ghép")):
-            continue
-
-        with st.container(border=True):
-            left, right = st.columns([1, 3])
-            with left:
-                if current_id in entry_by_id:
-                    st.image(entry_by_id[current_id]["pil"], use_container_width=True)
-                elif item["suggested_id"] in entry_by_id:
-                    st.image(entry_by_id[item["suggested_id"]]["pil"], caption="Ảnh gợi ý – chưa xác nhận", use_container_width=True)
-                else:
-                    st.caption("Chưa có ảnh")
-            with right:
-                st.markdown(f"**{item['row_idx'] + 1}. {item['name']}**")
-                st.caption(f"Hạng/khóa trong Excel: {clean_course_label(item['course']) or 'Chưa có'}")
-                st.caption(f"Nhận diện: {item['match_type']} · Độ tương đồng tên: {item['score']:.0%}")
-                options = [""] + image_ids
-                labels = {"": "— Chưa gán ảnh —", **image_labels}
-                default_id = current_id if current_id in options else ""
-                selected_id = st.selectbox(
-                    "Chọn đúng file ảnh cho học viên này",
-                    options=options,
-                    index=options.index(default_id),
-                    format_func=lambda x: labels.get(x, x),
-                    key=f"select_v4_{item['state_key']}"
-                )
-                st.session_state[item["state_key"]] = selected_id
-                if selected_id:
-                    if not item["match_type"].startswith("Tự ghép") or selected_id != item["suggested_id"]:
-                        st.success(f"Đã chọn: {entry_by_id[selected_id]['name']}")
-                    else:
-                        st.success(f"Đã tự ghép: {entry_by_id[selected_id]['name']}")
-                else:
-                    st.warning("Chưa gán ảnh – học viên này sẽ không có ảnh khi xuất nếu bật chế độ chỉ xuất người đã có ảnh.")
-
-    # Tạo bộ dữ liệu thẻ từ lựa chọn đã được người dùng xác nhận.
     cards_data = []
     matched_count = 0
-    used_image_ids = {}
-    for item in suggestions:
-        selected_id = st.session_state.get(item["state_key"], "")
-        if selected_id and selected_id in entry_by_id:
+
+    for _, row in df_students.iterrows():
+        st_name = row["Họ và tên"]
+        st_course = row["Hạng_Khóa"]
+        norm_st = normalize_name(st_name)
+
+        matched_entry = image_dict_exact.get(norm_st) or image_dict_no_accent.get(remove_accents(norm_st))
+        if matched_entry:
             matched_count += 1
-            used_image_ids.setdefault(selected_id, []).append(item["name"])
-            entry = entry_by_id[selected_id]
+            raw_filename, raw_pil = matched_entry
             cropped_pil = auto_straighten_and_crop(
-                entry["pil"],
+                raw_pil,
                 target_w_px=584,
                 target_h_px=892,
                 auto_trim_scan=auto_trim,
                 face_center=face_center
             )
             cards_data.append({
-                "name": item["name"],
-                "course": item["course"],
-                "file": entry["name"],
+                "name": st_name,
+                "course": st_course,
+                "file": raw_filename,
                 "image": cropped_pil,
-                "status": "✅ Đã ghép ảnh"
+                "status": "✅ Đã ghép"
             })
-        elif not only_matched:
-            cards_data.append({
-                "name": item["name"],
-                "course": item["course"],
-                "file": "—",
-                "image": None,
-                "status": "⚠️ Chưa gán ảnh"
-            })
-
-    duplicate_assignments = {img_id: names for img_id, names in used_image_ids.items() if len(names) > 1}
-    if duplicate_assignments:
-        st.error("⚠️ Có ảnh đang được gán cho nhiều học viên. Hãy kiểm tra trước khi in:")
-        for img_id, names in duplicate_assignments.items():
-            st.write(f"- **{entry_by_id[img_id]['name']}** đang gán cho: {', '.join(names)}")
-
-    # Phát hiện học viên trùng tên trong Excel.
-    duplicate_students = df_students["Họ và tên"].astype(str).map(image_match_key).duplicated(keep=False)
-    if duplicate_students.any():
-        dup_names = df_students.loc[duplicate_students, "Họ và tên"].astype(str).tolist()
-        st.warning("Có học viên trùng họ tên trong Excel: " + "; ".join(dup_names) +
-                   ". Cần kiểm tra thủ công để tránh nhầm người.")
+        else:
+            if not only_matched:
+                cards_data.append({
+                    "name": st_name,
+                    "course": st_course,
+                    "file": "—",
+                    "image": None,
+                    "status": "⚠️ Thiếu ảnh"
+                })
 
     c_stat1, c_stat2, c_stat3 = st.columns(3)
     c_stat1.metric("Tổng học viên trong Excel", len(df_students))
-    c_stat2.metric("Đã gán ảnh", matched_count)
-    c_stat3.metric("Chưa gán ảnh", len(df_students) - matched_count)
+    c_stat2.metric("Đã ghép khớp ảnh", matched_count)
+    c_stat3.metric("Chưa có ảnh", len(df_students) - matched_count)
 
     summary_df = pd.DataFrame([
         {
             "STT": idx + 1,
             "Họ và tên": c["name"],
             "Hạng/Khóa": clean_course_label(course_override) if course_override.strip() else clean_course_label(c["course"]),
-            "File ảnh đã gán": c["file"],
+            "File ảnh khớp": c["file"],
             "Trạng thái": c["status"]
         }
         for idx, c in enumerate(cards_data)
     ])
-    st.dataframe(summary_df, use_container_width=True, height=300)
+    st.dataframe(summary_df, use_container_width=True, height=250)
 
-    if duplicate_assignments:
-        st.error("Không nên xuất thẻ khi một ảnh đang được gán cho nhiều học viên. Hãy sửa các lựa chọn phía trên.")
-    elif cards_data:
+    preview_items = [c for c in cards_data if c["image"] is not None][:6]
+    if preview_items:
+        st.write("**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn khung thẻ:**")
+        cols = st.columns(len(preview_items))
+        for col, item in zip(cols, preview_items):
+            with col:
+                st.image(item["image"], caption=f"{item['name']}\n({clean_course_label(course_override) if course_override.strip() else clean_course_label(item['course'])})", use_container_width=True)
+
+    if cards_data:
         docx_bytes = build_cards_docx(cards_data, course_override=course_override)
         out_name = f"THE_HOC_VIEN_{(course_override or selected_sheet).replace(' ', '_')}.docx"
         st.download_button(
@@ -1085,7 +778,5 @@ if not df_students.empty:
             file_name=out_name,
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             type="primary",
-            use_container_width=True,
-            disabled=(matched_count == 0)
+            use_container_width=True
         )
-

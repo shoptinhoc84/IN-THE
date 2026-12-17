@@ -435,13 +435,13 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     sec.right_margin = Cm(0.8)
 
     img_cell_w = 3.04
-    txt_cell_w = 6.16  # Tăng lại 1 mm so với bản 91 mm: tổng chiều ngang thẻ 92 mm
+    txt_cell_w = 6.46  # Chiều ngang tổng thẻ 95 mm (3,04 + 6,46 cm)
     card_w = img_cell_w + txt_cell_w
     gap_w = 0.80
-    body_h = 4.60
+    body_h = 4.80  # Tăng chiều cao phần thân thêm 2 mm
 
     pic_w = 2.92
-    pic_h = 4.46
+    pic_h = 4.66  # Tăng ảnh theo chiều cao khung mới thêm 2 mm
 
     table = doc.add_table(rows=0, cols=5)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER

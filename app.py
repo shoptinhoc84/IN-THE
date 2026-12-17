@@ -435,7 +435,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     sec.right_margin = Cm(0.8)
 
     img_cell_w = 3.04
-    txt_cell_w = 6.46  # Chiều ngang tổng thẻ 95 mm (3,04 + 6,46 cm)
+    txt_cell_w = 6.96  # Chiều ngang tổng thẻ 100 mm (3,04 + 6,96 cm)
     card_w = img_cell_w + txt_cell_w
     gap_w = 0.80
     body_h = 4.80  # Tăng chiều cao phần thân thêm 2 mm

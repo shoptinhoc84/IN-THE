@@ -501,7 +501,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
             r1.font.name = "Times New Roman"
             r1.font.size = Pt(10.5)
-            r1.bold = True
+            r1.bold = False  # Tiêu đề trung tâm không in đậm
 
             p2 = c_head.add_paragraph()
             p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -511,7 +511,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             r2 = p2.add_run("NGUYỄN TRÌNH")
             r2.font.name = "Times New Roman"
             r2.font.size = Pt(10.5)
-            r2.bold = True
+            r2.bold = False  # Tên trung tâm không in đậm
 
             set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
             set_cell_margins(c_img, top=25, bottom=25, left=25, right=25)

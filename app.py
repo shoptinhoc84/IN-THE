@@ -914,7 +914,7 @@ if not df_students.empty:
     for rec in match_records:
         row_idx = rec["row_idx"]
         student_key = image_match_key(rec["name"])
-        state_key = f"photo_match_v3_{selected_sheet}_{row_idx}_{student_key}"
+        state_key = f"photo_match_v4_{selected_sheet}_{row_idx}_{student_key}"
         if state_key not in st.session_state:
             st.session_state[state_key] = (
                 rec["suggested_id"]
@@ -944,6 +944,25 @@ if not df_students.empty:
                     st.image(entry["pil"], caption=entry["name"], use_container_width=True)
 
     st.markdown("### Bảng kiểm tra và gán ảnh")
+    auto_assignable = [
+        x for x in suggestions
+        if x["match_type"].startswith("Tự ghép")
+        and x["suggested_id"] in entry_by_id
+    ]
+    if auto_assignable:
+        if st.button(
+            f"⚡ ÁP DỤNG {len(auto_assignable)} ẢNH TỰ GHÉP AN TOÀN",
+            type="primary",
+            use_container_width=True,
+            key=f"apply_auto_matches_v4_{selected_sheet}"
+        ):
+            for x in auto_assignable:
+                st.session_state[x["state_key"]] = x["suggested_id"]
+                widget_key = f"select_v4_{x['state_key']}"
+                st.session_state[widget_key] = x["suggested_id"]
+            st.success(f"Đã áp dụng {len(auto_assignable)} ảnh tự ghép. Kiểm tra các trường hợp trùng/gần giống trước khi tải thẻ.")
+            st.rerun()
+    st.caption("Ảnh có nhãn “Tự ghép chính xác” hoặc “Tự ghép gần đúng – lỗi gõ nhẹ” sẽ được tự gán. Ảnh trùng tên hoặc chỉ là gợi ý gần giống vẫn cần xác nhận để tránh nhầm người.")
     st.caption("Mỗi học viên có thể chọn ảnh khác bằng danh sách. Chọn “Chưa gán ảnh” nếu chưa xác định được; không nên đoán ảnh.")
 
     filter_choice = st.radio(
@@ -981,7 +1000,7 @@ if not df_students.empty:
                     options=options,
                     index=options.index(default_id),
                     format_func=lambda x: labels.get(x, x),
-                    key=f"select_{item['state_key']}"
+                    key=f"select_v4_{item['state_key']}"
                 )
                 st.session_state[item["state_key"]] = selected_id
                 if selected_id:

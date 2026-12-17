@@ -41,7 +41,7 @@ def remove_accents(text: str) -> str:
 def clean_course_label(raw_val: str) -> str:
     s = re.sub(r"\s+", " ", str(raw_val or "")).strip()
     if not s or s.lower() == "nan":
-        return ""
+        return "CE-16"
     s = re.sub(r"\.20\d{2}$", "", s)
     s = s.replace(".", "-").upper()
     s = re.sub(r"\s+(T2|T3|T4|T5|T6|T7|CN).*$", "", s, flags=re.IGNORECASE).strip()
@@ -106,16 +106,36 @@ def auto_straighten_and_crop(
         found = detect_inner_photo_rect(img)
         if found is not None:
             c, (x, y, bw, bh) = found
-            # Chỉ lấy vùng ảnh bên trong khung scan; tuyệt đối không xoay/nắn ảnh.
-            # Giữ nguyên chiều đứng tự nhiên của ảnh gốc.
-            pad_x = int(bw * 0.04)
-            pad_y = int(bh * 0.04)
-            x1 = max(0, x + pad_x)
-            y1 = max(0, y + pad_y)
-            x2 = min(w, x + bw - pad_x)
-            y2 = min(h, y + bh - pad_y)
-            if (x2 - x1) > 60 and (y2 - y1) > 60:
-                img = img[y1:y2, x1:x2]
+            rect = cv2.minAreaRect(c)
+            (_, _), (rw, rh), angle = rect
+            skew = angle if rw < rh else angle + 90
+            if skew > 45:
+                skew -= 90
+            elif skew < -45:
+                skew += 90
+
+            # Ảnh gần như ngay: giữ nguyên, chỉ crop viền.
+            # Chỉ deskew khi góc nghiêng đủ rõ để tránh xoay ảnh thẳng do nhiễu scan.
+            DESKEW_THRESHOLD_DEG = 0.8
+            if DESKEW_THRESHOLD_DEG < abs(skew) <= 25.0:
+                img = rotate_image_white_bg(img, skew)
+                found2 = detect_inner_photo_rect(img)
+                if found2 is not None:
+                    _, (x, y, bw, bh) = found2
+                else:
+                    # Không dùng tọa độ khung cũ sau khi xoay nếu không nhận diện lại được.
+                    found = None
+
+            if found is not None:
+                h, w = img.shape[:2]
+                pad_x = int(bw * 0.04)
+                pad_y = int(bh * 0.04)
+                x1 = max(0, x + pad_x)
+                y1 = max(0, y + pad_y)
+                x2 = min(w, x + bw - pad_x)
+                y2 = min(h, y + bh - pad_y)
+                if (x2 - x1) > 60 and (y2 - y1) > 60:
+                    img = img[y1:y2, x1:x2]
 
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
@@ -167,159 +187,51 @@ def auto_straighten_and_crop(
     return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
 
 # ==========================================
-# NHẬN DIỆN ĐỊNH DẠNG EXCEL THẬT + CHUẨN HÓA HẠNG/KHÓA
-# ==========================================
-OLE_XLS_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
-
-
-def get_uploaded_bytes(uploaded_excel) -> bytes:
-    uploaded_excel.seek(0)
-    return uploaded_excel.getvalue()
-
-
-def detect_excel_engine(uploaded_excel):
-    """Nhận diện theo chữ ký file, không chỉ dựa vào phần mở rộng."""
-    data = get_uploaded_bytes(uploaded_excel)
-    if data.startswith(OLE_XLS_SIGNATURE):
-        return "xlrd"
-    if data.startswith(b"PK\x03\x04"):
-        return "openpyxl"
-    suffix = os.path.splitext(getattr(uploaded_excel, "name", ""))[1].lower()
-    if suffix == ".xls":
-        return "xlrd"
-    if suffix in (".xlsx", ".xlsm"):
-        return "openpyxl"
-    raise ValueError("Không nhận diện được định dạng Excel. Hãy tải file .xls hoặc .xlsx hợp lệ.")
-
-
-def infer_rank_course(text):
-    """Đọc nhãn như C1.K22.2026, B.K19.2026, B01-K19, CE.K18."""
-    value = str(text or "").upper()
-    value = value.replace("_", " ").replace(".", " ").replace("-", " ")
-    match = re.search(r"(?<![A-Z0-9])(B01|C1|CE|B1|A1|B|C|D)\s+K\s*(\d+)\b", value)
-    if match:
-        return match.group(1), f"K{match.group(2)}"
-    match = re.search(r"(?<![A-Z0-9])(B01|C1|CE|B1|A1|B|C|D)\s+(?:KHOA|KHÓA)\s*(\d+)\b", value)
-    if match:
-        return match.group(1), f"K{match.group(2)}"
-    return "", ""
-
-
-def extract_rank_code(value):
-    text = str(value or "").strip().upper()
-    if not text or text.lower() == "nan":
-        return ""
-    token = re.split(r"[.\s_-]", text, maxsplit=1)[0]
-    return token if re.fullmatch(r"(B01|C1|CE|B1|A1|B|C|D)", token) else ""
-
-
-def extract_cohort_code(value):
-    text = str(value or "").strip().upper()
-    if not text or text.lower() == "nan":
-        return ""
-    match = re.search(r"\bK\s*[-._ ]?\s*(\d+)\b", text)
-    return f"K{match.group(1)}" if match else ""
-
-
-def find_excel_title_text(raw_df):
-    parts = []
-    for _, row in raw_df.head(8).iterrows():
-        parts.extend(str(v) for v in row.values if pd.notna(v))
-    return " ".join(parts)
-
-
-# ==========================================
 # 3. ĐỌC FILE EXCEL LINH HOẠT
 # ==========================================
-def load_student_excel(uploaded_excel, sheet_name: str, engine=None) -> pd.DataFrame:
-    file_bytes = get_uploaded_bytes(uploaded_excel)
-    engine = engine or detect_excel_engine(uploaded_excel)
-
-    try:
-        df_raw = pd.read_excel(io.BytesIO(file_bytes), sheet_name=sheet_name,
-                               header=None, engine=engine)
-    except ImportError as exc:
-        if engine == "xlrd":
-            raise RuntimeError(
-                "File này là Excel .xls cũ nhưng môi trường chưa có xlrd. "
-                "Hãy cập nhật requirements.txt có xlrd==2.0.2 rồi khởi động lại app."
-            ) from exc
-        raise
-
-    header_row = None
+def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
+    df_raw = pd.read_excel(uploaded_excel, sheet_name=sheet_name, header=None)
+    header_row = 0
     for idx, row in df_raw.iterrows():
         row_str = " ".join([str(v).lower() for v in row.values if pd.notna(v)])
-        if any(key in row_str for key in ("họ tên", "họ và tên", "họ tên học viên")):
+        if "họ tên" in row_str or "họ và tên" in row_str:
             header_row = idx
             break
-    if header_row is None:
-        return pd.DataFrame(columns=["Họ và tên", "Hạng_Khóa", "Hạng_Mã", "Khóa_Mã"])
 
-    df = pd.read_excel(io.BytesIO(file_bytes), sheet_name=sheet_name,
-                       header=header_row, engine=engine)
+    df = pd.read_excel(uploaded_excel, sheet_name=sheet_name, header=header_row)
     df.columns = [str(c).strip() for c in df.columns]
 
-    name_col = next(
-        (c for c in df.columns
-         if any(key in c.lower() for key in ("họ tên", "họ và tên"))),
-        None
-    )
+    name_col = None
+    for c in df.columns:
+        cl = c.lower()
+        if "họ tên" in cl or "họ và tên" in cl:
+            name_col = c
+            break
     if not name_col:
-        return pd.DataFrame(columns=["Họ và tên", "Hạng_Khóa", "Hạng_Mã", "Khóa_Mã"])
+        return pd.DataFrame()
 
-    rank_col = next((c for c in df.columns if "hạng đào tạo" in c.lower()), None)
-    if rank_col is None:
-        rank_col = next((c for c in df.columns if c.strip().lower() in ("hạng", "hạng học")), None)
-    cohort_col = next((c for c in df.columns if "khóa học" in c.lower()), None)
-    if cohort_col is None:
-        cohort_col = next((c for c in df.columns if c.strip().lower() in ("khóa", "khóa đào tạo")), None)
+    class_col = None
+    for key in ["hạng đào tạo", "khóa học", "hạng", "khóa"]:
+        for c in df.columns:
+            if key in c.lower():
+                class_col = c
+                break
+        if class_col:
+            break
 
-    title_text = find_excel_title_text(df_raw)
-    filename = getattr(uploaded_excel, "name", "")
-    fallback_rank, fallback_cohort = infer_rank_course(f"{filename} {title_text}")
+    result = pd.DataFrame()
+    result["Họ và tên"] = df[name_col].dropna().astype(str).str.strip()
+    result = result[result["Họ và tên"] != ""].copy()
+    result["Họ và tên"] = result["Họ và tên"].str.upper()
 
-    names = df[name_col].fillna("").astype(str).str.strip().str.upper()
-    result = pd.DataFrame({"Họ và tên": names})
-    result = result[result["Họ và tên"].ne("") & result["Họ và tên"].str.lower().ne("nan")].copy()
-
-    if rank_col:
-        raw_rank = df.loc[result.index, rank_col].fillna("").astype(str).str.strip()
-        rank_codes = raw_rank.apply(extract_rank_code)
+    if class_col:
+        raw_class = df.loc[result.index, class_col].fillna("").astype(str).str.strip()
+        result["Hạng_Khóa"] = raw_class.apply(clean_course_label)
     else:
-        rank_codes = pd.Series("", index=result.index, dtype="object")
-    if cohort_col:
-        raw_cohort = df.loc[result.index, cohort_col].fillna("").astype(str).str.strip()
-        cohort_codes = raw_cohort.apply(extract_cohort_code)
-    else:
-        cohort_codes = pd.Series("", index=result.index, dtype="object")
+        result["Hạng_Khóa"] = "CE-16"
 
-    if fallback_rank:
-        rank_codes = rank_codes.replace("", fallback_rank)
-    if fallback_cohort:
-        cohort_codes = cohort_codes.replace("", fallback_cohort)
-
-    result["Hạng_Mã"] = rank_codes
-    result["Khóa_Mã"] = cohort_codes
-    result["Hạng_Khóa"] = [
-        f"{rank}-{cohort}".strip("-") if rank or cohort else ""
-        for rank, cohort in zip(rank_codes, cohort_codes)
-    ]
     result.reset_index(drop=True, inplace=True)
     return result
-
-
-def get_default_student_sheet(sheet_names):
-    """Ưu tiên danh_sach vì thường có đủ Hạng đào tạo và Khóa học."""
-    preferred = ["danh_sach", "ce", "c1", "phan_cong_gv", "phan_cong"]
-    lowered = {str(name).lower(): i for i, name in enumerate(sheet_names)}
-    for name in preferred:
-        if name in lowered:
-            return lowered[name]
-    for i, name in enumerate(sheet_names):
-        low = str(name).lower()
-        if not any(k in low for k in ("gv", "xe", "teacher", "vehicle")):
-            return i
-    return 0
 
 # ==========================================
 # 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & KHÔNG ĐÈ VIỀN
@@ -423,13 +335,13 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     sec.right_margin = Cm(0.8)
 
     img_cell_w = 3.04
-    txt_cell_w = 6.96  # Chiều ngang tổng thẻ 100 mm (3,04 + 6,96 cm)
+    txt_cell_w = 6.26
     card_w = img_cell_w + txt_cell_w
     gap_w = 0.80
-    body_h = 4.80  # Tăng chiều cao phần thân thêm 2 mm
+    body_h = 4.60
 
     pic_w = 2.92
-    pic_h = 4.66  # Tăng ảnh theo chiều cao khung mới thêm 2 mm
+    pic_h = 4.46
 
     table = doc.add_table(rows=0, cols=5)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -441,8 +353,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
 
     for i in range(0, len(cards_data), 2):
         r_head = table.add_row()
-        # Mỗi trang Word tối đa 8 học viên (4 cặp thẻ).
-        page_break_before = (i > 0 and i % 8 == 0)
         r_body = table.add_row()
         prevent_row_split(r_head)
         prevent_row_split(r_body)
@@ -484,8 +394,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
             p1 = c_head.paragraphs[0]
-            if page_break_before:
-                p1._p.get_or_add_pPr().append(OxmlElement("w:pageBreakBefore"))
             p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p1.paragraph_format.space_before = Pt(0)
             p1.paragraph_format.space_after = Pt(1)
@@ -493,7 +401,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
             r1.font.name = "Times New Roman"
             r1.font.size = Pt(10.5)
-            r1.bold = False  # Tiêu đề trung tâm không in đậm
+            r1.bold = True
 
             p2 = c_head.add_paragraph()
             p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -503,7 +411,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             r2 = p2.add_run("NGUYỄN TRÌNH")
             r2.font.name = "Times New Roman"
             r2.font.size = Pt(10.5)
-            r2.bold = False  # Tên trung tâm không in đậm
+            r2.bold = True
 
             set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
             set_cell_margins(c_img, top=25, bottom=25, left=25, right=25)
@@ -574,11 +482,16 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
 # 5. GIAO DIỆN STREAMLIT
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Đọc Excel .xls/.xlsx • Chọn hạng và khóa học • Ghép ảnh theo tên • Chỉ crop ảnh, không xoay")
+st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Crop ảnh ngay; chỉ xoay/nắn khi phát hiện ảnh nghiêng")
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
-    auto_trim = st.checkbox("Tự động crop viền ảnh scan (không xoay ảnh)", value=True)
+    course_override = st.text_input(
+        "Tên Hạng / Khóa in trên thẻ (Để trống = tự lấy từ Excel)",
+        value="",
+        placeholder="Ví dụ: CE-16 hoặc B01-K19"
+    )
+    auto_trim = st.checkbox("Tự động crop viền; chỉ xoay/nắn khi ảnh bị nghiêng", value=True)
     face_center = st.checkbox("Tự động nhận diện khuôn mặt để căn chuẩn", value=True)
     only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
 
@@ -589,85 +502,20 @@ with col1:
     excel_file = st.file_uploader("Chọn file Excel (.xlsx, .xls)", type=["xlsx", "xls"])
     selected_sheet = None
     df_students = pd.DataFrame()
-    course_override = ""
 
     if excel_file:
-        try:
-            excel_engine = detect_excel_engine(excel_file)
-            excel_bytes = get_uploaded_bytes(excel_file)
-            xls = pd.ExcelFile(io.BytesIO(excel_bytes), engine=excel_engine)
-            default_idx = get_default_student_sheet(xls.sheet_names)
-            selected_sheet = st.selectbox(
-                "Chọn Sheet danh sách học viên:",
-                xls.sheet_names,
-                index=default_idx
-            )
-            file_kind = "Excel .xls cũ" if excel_engine == "xlrd" else "Excel .xlsx"
-            st.caption(f"Đã nhận diện nội dung file: **{file_kind}** (không chỉ dựa vào đuôi file).")
-            df_students = load_student_excel(excel_file, selected_sheet, engine=excel_engine)
-
-            if not df_students.empty:
-                st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
-
-                rank_options = sorted({v for v in df_students["Hạng_Mã"].dropna().astype(str) if v.strip()})
-                cohort_options = sorted({v for v in df_students["Khóa_Mã"].dropna().astype(str) if v.strip()})
-
-                if not rank_options or not cohort_options:
-                    fallback_rank, fallback_cohort = infer_rank_course(excel_file.name)
-                    if not rank_options and fallback_rank:
-                        rank_options = [fallback_rank]
-                    if not cohort_options and fallback_cohort:
-                        cohort_options = [fallback_cohort]
-
-                if rank_options or cohort_options:
-                    st.markdown("**2️⃣ Chọn hạng và khóa học để in trên thẻ**")
-                    rank_col_ui, cohort_col_ui = st.columns(2)
-                    with rank_col_ui:
-                        if rank_options:
-                            chosen_rank = st.selectbox(
-                                "Hạng đào tạo", rank_options, index=0,
-                                key=f"rank_{excel_file.name}_{selected_sheet}"
-                            )
-                        else:
-                            chosen_rank = st.text_input(
-                                "Hạng đào tạo", value="",
-                                key=f"rank_manual_{excel_file.name}_{selected_sheet}"
-                            ).strip().upper()
-                    with cohort_col_ui:
-                        if cohort_options:
-                            chosen_cohort = st.selectbox(
-                                "Khóa học", cohort_options, index=0,
-                                key=f"cohort_{excel_file.name}_{selected_sheet}"
-                            )
-                        else:
-                            chosen_cohort = st.text_input(
-                                "Khóa học", value="",
-                                key=f"cohort_manual_{excel_file.name}_{selected_sheet}"
-                            ).strip().upper()
-
-                    # Lọc nếu một sheet chứa nhiều hạng hoặc nhiều khóa khác nhau.
-                    if chosen_rank and df_students["Hạng_Mã"].nunique() > 1:
-                        df_students = df_students[df_students["Hạng_Mã"].eq(chosen_rank)].copy()
-                    if chosen_cohort and df_students["Khóa_Mã"].nunique() > 1:
-                        df_students = df_students[df_students["Khóa_Mã"].eq(chosen_cohort)].copy()
-
-                    course_override = f"{chosen_rank}-{chosen_cohort}".strip("-")
-                    st.info(f"Nhãn sẽ in trên thẻ: **{course_override or 'Chưa chọn hạng/khóa'}**")
-                else:
-                    st.warning("Không tự nhận diện được hạng/khóa từ Excel hoặc tên file. Hãy nhập bên dưới.")
-                    rank_manual, cohort_manual = st.columns(2)
-                    with rank_manual:
-                        chosen_rank = st.text_input("Hạng đào tạo", value="", key=f"rank_manual_{excel_file.name}")
-                    with cohort_manual:
-                        chosen_cohort = st.text_input("Khóa học", value="", key=f"cohort_manual_{excel_file.name}")
-                    course_override = f"{chosen_rank.strip().upper()}-{chosen_cohort.strip().upper()}".strip("-")
-            else:
-                st.error("Không tìm thấy cột Họ tên/Họ và tên trong sheet đã chọn. Hãy chọn sheet danh sách khác.")
-        except Exception as exc:
-            st.error(f"Không đọc được file Excel: {exc}")
+        xls = pd.ExcelFile(excel_file)
+        default_idx = 0
+        for idx, s in enumerate(xls.sheet_names):
+            if s.lower() in ["danh_sach", "phan_cong_gv"]:
+                default_idx = idx
+                break
+        selected_sheet = st.selectbox("Chọn Sheet danh sách:", xls.sheet_names, index=default_idx)
+        df_students = load_student_excel(excel_file, selected_sheet)
+        st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
 
 with col2:
-    st.subheader("3️⃣ Tải thư mục ảnh học viên")
+    st.subheader("2️⃣ Tải thư mục ảnh học viên")
     uploaded_files = st.file_uploader(
         "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP nén thư mục ảnh",
         type=["jpg", "jpeg", "png", "webp", "zip"],
@@ -676,7 +524,6 @@ with col2:
 
 image_dict_exact = {}
 image_dict_no_accent = {}
-image_files_all = []
 
 if uploaded_files:
     for uf in uploaded_files:
@@ -689,58 +536,27 @@ if uploaded_files:
                         pil = Image.open(io.BytesIO(z.read(zname)))
                         image_dict_exact[norm] = (base_name, pil)
                         image_dict_no_accent[remove_accents(norm)] = (base_name, pil)
-                        image_files_all.append((base_name, pil, norm))
         else:
             norm = normalize_name(uf.name)
             pil = Image.open(uf)
             image_dict_exact[norm] = (uf.name, pil)
             image_dict_no_accent[remove_accents(norm)] = (uf.name, pil)
-            image_files_all.append((uf.name, pil, norm))
 
     st.info(f"📸 Đã nạp **{len(image_dict_exact)}** ảnh học viên sẵn sàng ghép tự động.")
 
 if not df_students.empty:
     st.divider()
-    st.subheader("4️⃣ Kiểm tra ghép ảnh & Xuất file Word in thẻ")
+    st.subheader("3️⃣ Kiểm tra ghép ảnh & Xuất file Word in thẻ")
 
     cards_data = []
     matched_count = 0
-    normalized_students = df_students["Họ và tên"].apply(normalize_name)
-    duplicate_names = set(normalized_students[normalized_students.duplicated(keep=False)].tolist())
-    used_duplicate_image_names = set()
 
-    for student_idx, (_, row) in enumerate(df_students.iterrows()):
+    for _, row in df_students.iterrows():
         st_name = row["Họ và tên"]
         st_course = row["Hạng_Khóa"]
         norm_st = normalize_name(st_name)
 
         matched_entry = image_dict_exact.get(norm_st) or image_dict_no_accent.get(remove_accents(norm_st))
-
-        # Học viên trùng họ tên: không tự lấy một ảnh gán cho nhiều người.
-        # Hiện danh sách ảnh để người dùng chọn đúng ảnh cho từng dòng.
-        if norm_st in duplicate_names:
-            available = [
-                item for item in image_files_all
-                if item[0] not in used_duplicate_image_names
-                and (item[2] == norm_st or remove_accents(item[2]) == remove_accents(norm_st))
-            ]
-            st.warning(f"Trùng họ tên: {st_name}. Vui lòng chọn đúng ảnh cho học viên ở dòng Excel này.")
-            options = ["— Chưa xác nhận ảnh —"] + [item[0] for item in available]
-            selected_photo = st.selectbox(
-                f"Chọn ảnh cho {st_name} (dòng {student_idx + 1})",
-                options,
-                key=f"duplicate_photo_{student_idx}_{norm_st}"
-            )
-            if selected_photo != "— Chưa xác nhận ảnh —":
-                selected_item = next((item for item in available if item[0] == selected_photo), None)
-                if selected_item:
-                    matched_entry = (selected_item[0], selected_item[1])
-                    used_duplicate_image_names.add(selected_item[0])
-                else:
-                    matched_entry = None
-            else:
-                matched_entry = None
-
         if matched_entry:
             matched_count += 1
             raw_filename, raw_pil = matched_entry
@@ -787,7 +603,7 @@ if not df_students.empty:
 
     preview_items = [c for c in cards_data if c["image"] is not None][:6]
     if preview_items:
-        st.write("**Xem trước ảnh sau khi crop chuẩn khung thẻ (giữ nguyên chiều ảnh gốc):**")
+        st.write("**Xem trước ảnh sau khi crop; ảnh nghiêng mới được tự động nắn thẳng:**")
         cols = st.columns(len(preview_items))
         for col, item in zip(cols, preview_items):
             with col:

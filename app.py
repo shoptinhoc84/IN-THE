@@ -16,7 +16,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
 st.set_page_config(
-    page_title="Tạo Thẻ Học Viên Tự Động - Nguyễn Trình",
+    page_title="Tạo Thẻ Học Viên Tự Động - Nguyễn Trình (V5)",
     page_icon="🪪",
     layout="wide"
 )
@@ -94,8 +94,8 @@ def detect_inner_photo_rect(img: np.ndarray):
 
 def auto_straighten_and_crop(
     pil_img: Image.Image,
-    target_w_px=584,
-    target_h_px=892,
+    target_w_px=608,
+    target_h_px=920,
     auto_trim_scan=True,
     face_center=True
 ) -> Image.Image:
@@ -422,7 +422,7 @@ def _add_card_to_cell(container_cell, student, course_override,
     set_cell_width_dxa(txt_cell, txt_cell_w)
     set_cell_border(img_cell, left=b_none, right=b_solid, top=b_none, bottom=b_none)
     set_cell_border(txt_cell, left=b_none, right=b_none, top=b_none, bottom=b_none)
-    set_cell_margins(img_cell, top=25, bottom=25, left=25, right=25)
+    set_cell_margins(img_cell, top=0, bottom=0, left=0, right=0)
     set_cell_margins(txt_cell, top=40, bottom=40, left=50, right=50)
     img_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     txt_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
@@ -430,6 +430,10 @@ def _add_card_to_cell(container_cell, student, course_override,
     p_img = img_cell.paragraphs[0]
     _set_paragraph_compact(p_img)
     p_img.paragraph_format.line_spacing = 1.0
+    p_img.paragraph_format.space_before = Pt(0)
+    p_img.paragraph_format.space_after = Pt(0)
+    p_img.paragraph_format.left_indent = Pt(0)
+    p_img.paragraph_format.right_indent = Pt(0)
     if student.get("image") is not None:
         img_buf = io.BytesIO()
         student["image"].save(img_buf, format="PNG")
@@ -489,9 +493,9 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     card_w = img_cell_w + txt_cell_w
     gap_w = 0.80
     body_h = 4.60
-    # Ảnh gần sát vùng khả dụng trong ô ảnh (đã tính lề ô), không kéo méo tỷ lệ.
-    pic_w = 2.95
-    pic_h = 4.50
+    # Ảnh phủ kín toàn bộ ô ảnh; tỷ lệ crop được đồng bộ đúng với kích thước in.
+    pic_w = 3.04
+    pic_h = 4.60
     card_total_h = 1.15 + body_h
 
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}

@@ -128,8 +128,10 @@ def auto_straighten_and_crop(
 
             if found is not None:
                 h, w = img.shape[:2]
-                pad_x = int(bw * 0.04)
-                pad_y = int(bh * 0.04)
+                # Chỉ chừa mép an toàn rất nhỏ; 4% trước đây làm ảnh bị hở
+                # khoảng trắng rõ ở phía trên đầu và dưới vai.
+                pad_x = int(bw * 0.02)
+                pad_y = int(bh * 0.01)
                 x1 = max(0, x + pad_x)
                 y1 = max(0, y + pad_y)
                 x2 = min(w, x + bw - pad_x)
@@ -153,7 +155,9 @@ def auto_straighten_and_crop(
                 face_cx = fx + fw / 2.0
                 face_cy = fy + fh * 0.45
 
-                ideal_h = int(fh * 2.38)
+                # Crop gần hơn một chút quanh khuôn mặt để ảnh phủ khung tốt hơn,
+                # nhưng vẫn giữ đủ phần cổ và vai.
+                ideal_h = int(fh * 2.20)
                 ideal_w = int(ideal_h * target_ratio)
 
                 if ideal_w > cw or ideal_h > ch:
@@ -168,7 +172,7 @@ def auto_straighten_and_crop(
                     crop_h = ideal_h
 
                 x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
-                y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
+                y1 = int(np.clip(face_cy - crop_h * 0.40, 0, max(0, ch - crop_h)))
                 cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
 
     if cropped is None:
@@ -485,8 +489,9 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     card_w = img_cell_w + txt_cell_w
     gap_w = 0.80
     body_h = 4.60
-    pic_w = 2.92
-    pic_h = 4.46
+    # Ảnh gần sát vùng khả dụng trong ô ảnh (đã tính lề ô), không kéo méo tỷ lệ.
+    pic_w = 2.95
+    pic_h = 4.50
     card_total_h = 1.15 + body_h
 
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}

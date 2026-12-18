@@ -362,6 +362,13 @@ def _add_card_to_cell(container_cell, student, course_override,
     """Toàn bộ tiêu đề + ảnh + chữ nằm trong một khối thẻ duy nhất."""
     _remove_cell_default_paragraph(container_cell)
 
+    # Vẽ cạnh trái trực tiếp trên ô của bảng bố cục ngoài.
+    # Word đôi khi cắt nét trái của bảng lồng nhau khi bảng con sát mép ô cha.
+    # Đặt nét trái ở ô cha giúp cạnh trái luôn hiển thị khi mở/in bằng Word.
+    set_cell_border(container_cell, left=b_solid, top=b_none,
+                    right=b_none, bottom=b_none)
+    set_cell_margins(container_cell, top=0, bottom=0, left=0, right=0)
+
     # Một bảng vỏ chỉ có MỘT hàng/MỘT ô: Word không thể tách tiêu đề
     # khỏi thân thẻ khi hàng ngoài cũng được khóa cantSplit.
     shell = container_cell.add_table(rows=1, cols=1)
@@ -371,7 +378,9 @@ def _add_card_to_cell(container_cell, student, course_override,
     prevent_row_split(shell_row)
     shell_cell = shell_row.cells[0]
     set_cell_width_dxa(shell_cell, img_cell_w + txt_cell_w)
-    set_cell_border(shell_cell, top=b_solid, left=b_solid, right=b_solid, bottom=b_solid)
+    # Cạnh trái do ô cha vẽ để tránh Word làm mất nét ở bảng lồng.
+    set_cell_border(shell_cell, top=b_solid, left=b_none,
+                    right=b_solid, bottom=b_solid)
     set_cell_margins(shell_cell, top=0, bottom=0, left=0, right=0)
     shell_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 

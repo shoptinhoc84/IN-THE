@@ -175,11 +175,6 @@ def auto_straighten_and_crop(
             y1 = (ch - crop_h) // 2
             cropped = img[y1:y1 + crop_h, :]
 
-    # Cắt bớt 1.2% mỗi cạnh để loại viền trắng/đen của ảnh scan, rồi mới resize đúng tỉ lệ khung
-    th, tw = cropped.shape[:2]
-    mx, my = int(tw * 0.012), int(th * 0.012)
-    if tw - 2 * mx > 40 and th - 2 * my > 40:
-        cropped = cropped[my:th - my, mx:tw - mx]
     resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
     return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
 
@@ -233,12 +228,6 @@ def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
 # ==========================================
 # 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & KHÔNG ĐÈ VIỀN
 # ==========================================
-# Kích thước ảnh = đúng lòng ô ảnh (ô 3.04 x 4.60 cm trừ viền 1pt ≈ 0.04 cm)
-PIC_W_CM = 3.00
-PIC_H_CM = 4.56
-TARGET_W_PX = 584
-TARGET_H_PX = int(round(TARGET_W_PX * PIC_H_CM / PIC_W_CM))  # giữ đúng tỉ lệ khung
-
 def cm_to_dxa(cm_val: float) -> int:
     return int(round(cm_val * 566.929))
 
@@ -327,16 +316,6 @@ def set_exact_row_height(row, height_cm: float):
     trHeight.set(qn("w:hRule"), "exact")
     trPr.append(trHeight)
 
-def set_min_row_height(row, height_cm: float):
-    """Chiều cao tối thiểu: hàng tự giãn ôm sát ảnh, không bị cắt/hở như hàng 'exact'."""
-    trPr = row._tr.get_or_add_trPr()
-    for old in trPr.findall(qn("w:trHeight")):
-        trPr.remove(old)
-    trHeight = OxmlElement("w:trHeight")
-    trHeight.set(qn("w:val"), str(cm_to_dxa(height_cm)))
-    trHeight.set(qn("w:hRule"), "atLeast")
-    trPr.append(trHeight)
-
 def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     doc = docx.Document()
     sec = doc.sections[0]
@@ -351,49 +330,26 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     txt_cell_w = 6.26
     card_w = img_cell_w + txt_cell_w
     gap_w = 0.80
-    head_h = 1.15
     body_h = 4.60
-    gap_h = 0.28
-    # Vùng in cao 28.2 cm -> mỗi trang chứa đúng 4 cặp (8 thẻ) = 4 x 6.03 cm; hàng thứ 5 không lọt
-    PAIRS_PER_PAGE = 4
-    col_ws = [img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w]
+
+    pic_w = 2.92
+    pic_h = 4.46
+
+    table = doc.add_table(rows=0, cols=5)
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    set_fixed_table_layout(table, [img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w])
 
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
     b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
 
-    def new_table():
-        t = doc.add_table(rows=0, cols=5)
-        t.alignment = WD_TABLE_ALIGNMENT.CENTER
-        t.autofit = False
-        set_fixed_table_layout(t, col_ws)
-        return t
-
-    def add_page_spacer():
-        # Đoạn 1pt bắt đầu ở trang mới -> mỗi bảng nằm trọn 1 trang, tiêu đề không bao giờ tách khỏi thân thẻ
-        p = doc.add_paragraph()
-        p.paragraph_format.page_break_before = True
-        p.paragraph_format.space_before = Pt(0)
-        p.paragraph_format.space_after = Pt(0)
-        p.paragraph_format.line_spacing = Pt(1)
-        r = p.add_run("")
-        r.font.size = Pt(1)
-
-    table = new_table()
-    pairs_on_page = 0
-    n_pairs = (len(cards_data) + 1) // 2
-
-    for pair_no, i in enumerate(range(0, len(cards_data), 2)):
-        if pairs_on_page == PAIRS_PER_PAGE:
-            add_page_spacer()
-            table = new_table()
-            pairs_on_page = 0
-
+    for i in range(0, len(cards_data), 2):
         r_head = table.add_row()
         r_body = table.add_row()
         prevent_row_split(r_head)
         prevent_row_split(r_body)
-        set_exact_row_height(r_head, head_h)
-        set_min_row_height(r_body, PIC_H_CM)
+        set_exact_row_height(r_head, 1.15)
+        set_exact_row_height(r_body, body_h)
 
         set_cell_width_dxa(r_head.cells[2], gap_w)
         set_cell_width_dxa(r_body.cells[2], gap_w)
@@ -434,7 +390,6 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             p1.paragraph_format.space_before = Pt(0)
             p1.paragraph_format.space_after = Pt(1)
             p1.paragraph_format.line_spacing = 1.05
-            p1.paragraph_format.keep_with_next = True
             r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
             r1.font.name = "Times New Roman"
             r1.font.size = Pt(10.5)
@@ -445,15 +400,13 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             p2.paragraph_format.space_before = Pt(0)
             p2.paragraph_format.space_after = Pt(0)
             p2.paragraph_format.line_spacing = 1.05
-            p2.paragraph_format.keep_with_next = True
             r2 = p2.add_run("NGUYỄN TRÌNH")
             r2.font.name = "Times New Roman"
             r2.font.size = Pt(10.5)
             r2.bold = True
 
-            # Ô ảnh: lề 0 + ảnh đúng bằng lòng ô -> không còn khe hở
             set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
-            set_cell_margins(c_img, top=0, bottom=0, left=0, right=0)
+            set_cell_margins(c_img, top=25, bottom=25, left=25, right=25)
             c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
             p_img = c_img.paragraphs[0]
@@ -461,24 +414,11 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             p_img.paragraph_format.space_before = Pt(0)
             p_img.paragraph_format.space_after = Pt(0)
             p_img.paragraph_format.line_spacing = 1.0
-            p_img.paragraph_format.left_indent = Cm(0)
-            p_img.paragraph_format.right_indent = Cm(0)
             if student["image"] is not None:
                 img_buf = io.BytesIO()
                 student["image"].save(img_buf, format="PNG")
                 img_buf.seek(0)
-                # Dòng chứa ảnh dùng cỡ chữ 1pt để không cộng thêm chiều cao/descent làm ảnh bị co lại
-                pPr = p_img._p.get_or_add_pPr()
-                rPr_mark = OxmlElement("w:rPr")
-                sz_mark = OxmlElement("w:sz"); sz_mark.set(qn("w:val"), "2")
-                rPr_mark.append(sz_mark)
-                pPr.append(rPr_mark)
-                run_img = p_img.add_run()
-                run_img.font.size = Pt(1)
-                shape = run_img.add_picture(img_buf, width=Cm(PIC_W_CM), height=Cm(PIC_H_CM))
-                # Ép khoảng đệm quanh ảnh = 0 (LibreOffice/WPS/Google Docs mặc định chèn ~0.3 cm nếu thiếu)
-                for attr in ("distT", "distB", "distL", "distR"):
-                    shape._inline.set(attr, "0")
+                p_img.add_run().add_picture(img_buf, width=Cm(pic_w), height=Cm(pic_h))
             else:
                 r_noimg = p_img.add_run("(Chưa có ảnh)")
                 r_noimg.font.size = Pt(9)
@@ -519,22 +459,11 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
             rt3.font.size = Pt(hang_font_pt)
             rt3.bold = True
 
-        pairs_on_page += 1
-        is_last_on_page = (pairs_on_page == PAIRS_PER_PAGE) or (pair_no == n_pairs - 1)
-        if not is_last_on_page:
-            r_gap = table.add_row()
-            prevent_row_split(r_gap)
-            set_exact_row_height(r_gap, gap_h)
-            for col_i, w_val in enumerate(col_ws):
-                set_cell_width_dxa(r_gap.cells[col_i], w_val)
-                set_cell_border(r_gap.cells[col_i], top=b_none, bottom=b_none, left=b_none, right=b_none)
-
-    # Đoạn cuối bắt buộc phải có sau bảng; thu nhỏ 1pt để không sinh trang trắng
-    p_end = doc.add_paragraph()
-    p_end.paragraph_format.space_before = Pt(0)
-    p_end.paragraph_format.space_after = Pt(0)
-    p_end.paragraph_format.line_spacing = Pt(1)
-    p_end.add_run("").font.size = Pt(1)
+        r_gap = table.add_row()
+        set_exact_row_height(r_gap, 0.28)
+        for col_i, w_val in enumerate([img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w]):
+            set_cell_width_dxa(r_gap.cells[col_i], w_val)
+            set_cell_border(r_gap.cells[col_i], top=b_none, bottom=b_none, left=b_none, right=b_none)
 
     out = io.BytesIO()
     doc.save(out)
@@ -625,8 +554,8 @@ if not df_students.empty:
             raw_filename, raw_pil = matched_entry
             cropped_pil = auto_straighten_and_crop(
                 raw_pil,
-                target_w_px=TARGET_W_PX,
-                target_h_px=TARGET_H_PX,
+                target_w_px=584,
+                target_h_px=892,
                 auto_trim_scan=auto_trim,
                 face_center=face_center
             )

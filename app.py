@@ -16,7 +16,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
 st.set_page_config(
-    page_title="Tạo Thẻ Học Viên Tự Động - Nguyễn Trình (V5)",
+    page_title="Tạo Thẻ Học Viên Tự Động - Nguyễn Trình",
     page_icon="🪪",
     layout="wide"
 )
@@ -50,7 +50,6 @@ def clean_course_label(raw_val: str) -> str:
 # ==========================================
 # 2. TỰ ĐỘNG XOAY THẲNG & CROP CHUẨN KHUNG ẢNH THẺ
 # ==========================================
-@st.cache_resource(show_spinner=False)
 def load_face_cascade():
     data_obj = getattr(cv2, "data", None)
     cascade_dir = getattr(data_obj, "haarcascades", None) if data_obj is not None else None
@@ -71,24 +70,14 @@ def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
 
-
 def detect_inner_photo_rect(img: np.ndarray):
-    """Detect the printed photo boundary on a thumbnail, then map coordinates back."""
     h, w = img.shape[:2]
-    max_side = 1200
-    scale = min(1.0, max_side / float(max(h, w)))
-    if scale < 1.0:
-        small = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))),
-                           interpolation=cv2.INTER_AREA)
-    else:
-        small = img
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    sh, sw = small.shape[:2]
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (3, 3), 0)
-    edges = cv2.Canny(blur, 45, 130)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=1)
+    edges = cv2.Canny(blur, 30, 100)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
 
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best_rect = None
@@ -96,45 +85,28 @@ def detect_inner_photo_rect(img: np.ndarray):
     for c in contours:
         x, y, bw, bh = cv2.boundingRect(c)
         area = bw * bh
-        ratio = area / float(max(sw * sh, 1))
+        ratio = area / float(w * h)
         aspect = bw / float(max(bh, 1))
-        if 0.25 < ratio < 0.96 and 0.50 < aspect < 0.95 and area > best_area:
+        if 0.25 < ratio < 0.92 and 0.50 < aspect < 0.95 and area > best_area:
             best_area = area
-            best_rect = (x, y, bw, bh)
-
-    if best_rect is None:
-        return None
-    x, y, bw, bh = best_rect
-    inv = 1.0 / scale
-    x, y, bw, bh = [int(round(v * inv)) for v in (x, y, bw, bh)]
-    x = max(0, min(x, w - 1))
-    y = max(0, min(y, h - 1))
-    bw = max(1, min(bw, w - x))
-    bh = max(1, min(bh, h - y))
-    # Rebuild a simple rectangle contour in original coordinates for minAreaRect.
-    contour = np.array([[[x, y]], [[x + bw, y]], [[x + bw, y + bh]], [[x, y + bh]]],
-                       dtype=np.int32)
-    return (contour, (x, y, bw, bh))
-
+            best_rect = (c, (x, y, bw, bh))
+    return best_rect
 
 def auto_straighten_and_crop(
     pil_img: Image.Image,
-    target_w_px=608,
-    target_h_px=920,
+    target_w_px=584,
+    target_h_px=892,
     auto_trim_scan=True,
     face_center=True
 ) -> Image.Image:
-    """Process at bounded resolution to avoid memory spikes on large scans."""
-    pil_img = pil_img.convert("RGB")
-    pil_img.thumbnail((1800, 2400), Image.Resampling.LANCZOS)
-    img = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+    img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
 
     if auto_trim_scan:
         found = detect_inner_photo_rect(img)
         if found is not None:
-            contour, (x, y, bw, bh) = found
-            rect = cv2.minAreaRect(contour)
+            c, (x, y, bw, bh) = found
+            rect = cv2.minAreaRect(c)
             (_, _), (rw, rh), angle = rect
             skew = angle if rw < rh else angle + 90
             if skew > 45:
@@ -142,20 +114,20 @@ def auto_straighten_and_crop(
             elif skew < -45:
                 skew += 90
 
-            # Only deskew a clearly tilted scan; leave upright portraits untouched.
-            if 0.8 < abs(skew) <= 15.0:
+            if 0.3 <= abs(skew) <= 25.0:
                 img = rotate_image_white_bg(img, skew)
-                found = detect_inner_photo_rect(img)
+                found2 = detect_inner_photo_rect(img)
+                if found2 is not None:
+                    _, (x, y, bw, bh) = found2
 
-            if found is not None:
-                _, (x, y, bw, bh) = found
-                # Small safety inset removes only the printed frame edge.
-                pad_x = int(bw * 0.008)
-                pad_y = int(bh * 0.008)
-                x1, y1 = max(0, x + pad_x), max(0, y + pad_y)
-                x2, y2 = min(w, x + bw - pad_x), min(h, y + bh - pad_y)
-                if x2 - x1 > 80 and y2 - y1 > 80:
-                    img = img[y1:y2, x1:x2]
+            pad_x = int(bw * 0.04)
+            pad_y = int(bh * 0.04)
+            x1 = max(0, x + pad_x)
+            y1 = max(0, y + pad_y)
+            x2 = min(w, x + bw - pad_x)
+            y2 = min(h, y + bh - pad_y)
+            if (x2 - x1) > 60 and (y2 - y1) > 60:
+                img = img[y1:y2, x1:x2]
 
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
@@ -164,80 +136,47 @@ def auto_straighten_and_crop(
     if face_center:
         face_cascade = load_face_cascade()
         if face_cascade is not None:
-            # Face detection runs on a smaller copy, never the full scan.
-            max_face_side = 900
-            face_scale = min(1.0, max_face_side / float(max(ch, cw)))
-            if face_scale < 1.0:
-                detect_img = cv2.resize(
-                    img,
-                    (max(1, int(cw * face_scale)), max(1, int(ch * face_scale))),
-                    interpolation=cv2.INTER_AREA
-                )
-            else:
-                detect_img = img
-            f_gray = cv2.cvtColor(detect_img, cv2.COLOR_BGR2GRAY)
+            f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             faces = face_cascade.detectMultiScale(
-                f_gray,
-                scaleFactor=1.12,
-                minNeighbors=5,
-                minSize=(max(24, int(detect_img.shape[1] * 0.10)),
-                         max(24, int(detect_img.shape[0] * 0.10)))
+                f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
             )
             if len(faces) > 0:
                 fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-                inv = 1.0 / face_scale
-                fx, fy, fw, fh = [int(round(v * inv)) for v in (fx, fy, fw, fh)]
                 face_cx = fx + fw / 2.0
                 face_cy = fy + fh * 0.45
 
-                # Portrait framing: retain head, neck and shoulders without distorting.
-                ideal_h = int(fh * 2.55)
+                ideal_h = int(fh * 2.38)
                 ideal_w = int(ideal_h * target_ratio)
+
                 if ideal_w > cw or ideal_h > ch:
-                    if cw / float(max(ch, 1)) > target_ratio:
+                    if cw / float(ch) > target_ratio:
                         crop_h = ch
-                        crop_w = min(cw, int(crop_h * target_ratio))
+                        crop_w = int(crop_h * target_ratio)
                     else:
                         crop_w = cw
-                        crop_h = min(ch, int(crop_w / target_ratio))
+                        crop_h = int(crop_w / target_ratio)
                 else:
-                    crop_w, crop_h = ideal_w, ideal_h
+                    crop_w = ideal_w
+                    crop_h = ideal_h
 
                 x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
-                # Put the face a little above center to leave natural shoulder space.
-                y1 = int(np.clip(face_cy - crop_h * 0.34, 0, max(0, ch - crop_h)))
+                y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
                 cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
 
-    if cropped is None or cropped.size == 0:
-        if cw / float(max(ch, 1)) > target_ratio:
+    if cropped is None:
+        if cw / float(ch) > target_ratio:
             crop_h = ch
-            crop_w = max(1, int(crop_h * target_ratio))
-            x1 = max(0, (cw - crop_w) // 2)
+            crop_w = int(crop_h * target_ratio)
+            x1 = (cw - crop_w) // 2
             cropped = img[:, x1:x1 + crop_w]
         else:
             crop_w = cw
-            crop_h = max(1, int(crop_w / target_ratio))
-            y1 = max(0, (ch - crop_h) // 2)
+            crop_h = int(crop_w / target_ratio)
+            y1 = (ch - crop_h) // 2
             cropped = img[y1:y1 + crop_h, :]
 
-    resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_AREA if cropped.shape[1] > target_w_px else cv2.INTER_CUBIC)
+    resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
     return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
-
-
-@st.cache_data(show_spinner=False, max_entries=96)
-def process_image_cached(image_bytes: bytes, auto_trim_scan: bool, face_center: bool) -> bytes:
-    """Cache processed photo bytes so Streamlit reruns do not reprocess all photos."""
-    with Image.open(io.BytesIO(image_bytes)) as im:
-        result = auto_straighten_and_crop(
-            im,
-            target_w_px=608,
-            target_h_px=920,
-            auto_trim_scan=auto_trim_scan,
-            face_center=face_center
-        )
-        buf = io.BytesIO()
-        result.save(buf, format="JPEG", quality=92, optimize=True)
-        return buf.getvalue()
 
 # ==========================================
 # 3. ĐỌC FILE EXCEL LINH HOẠT
@@ -368,16 +307,6 @@ def prevent_row_split(row):
     trPr = row._tr.get_or_add_trPr()
     trPr.append(OxmlElement("w:cantSplit"))
 
-def set_min_row_height(row, height_cm: float):
-    trPr = row._tr.get_or_add_trPr()
-    for old in trPr.findall(qn("w:trHeight")):
-        trPr.remove(old)
-    trHeight = OxmlElement("w:trHeight")
-    trHeight.set(qn("w:val"), str(cm_to_dxa(height_cm)))
-    trHeight.set(qn("w:hRule"), "atLeast")
-    trPr.append(trHeight)
-
-
 def set_exact_row_height(row, height_cm: float):
     trPr = row._tr.get_or_add_trPr()
     for old in trPr.findall(qn("w:trHeight")):
@@ -387,145 +316,7 @@ def set_exact_row_height(row, height_cm: float):
     trHeight.set(qn("w:hRule"), "exact")
     trPr.append(trHeight)
 
-def _set_paragraph_compact(paragraph, alignment=WD_ALIGN_PARAGRAPH.CENTER):
-    paragraph.alignment = alignment
-    paragraph.paragraph_format.space_before = Pt(0)
-    paragraph.paragraph_format.space_after = Pt(0)
-    paragraph.paragraph_format.keep_together = True
-    paragraph.paragraph_format.widow_control = True
-
-
-def _set_run_font(run, size_pt, bold=True):
-    run.font.name = "Times New Roman"
-    run.font.size = Pt(size_pt)
-    run.bold = bold
-    run.font.color.rgb = RGBColor(0, 0, 0)
-
-
-def _remove_cell_default_paragraph(cell):
-    # Bỏ đoạn trống mặc định để bảng con không bị đội chiều cao.
-    if cell.paragraphs:
-        p = cell.paragraphs[0]._element
-        p.getparent().remove(p)
-
-
-def _add_card_to_cell(container_cell, student, course_override,
-                      img_cell_w, txt_cell_w, pic_w, pic_h,
-                      body_h, b_solid, b_none):
-    """Toàn bộ tiêu đề + ảnh + chữ nằm trong một khối thẻ duy nhất."""
-    _remove_cell_default_paragraph(container_cell)
-
-    # Vẽ cạnh trái trực tiếp trên ô của bảng bố cục ngoài.
-    # Word đôi khi cắt nét trái của bảng lồng nhau khi bảng con sát mép ô cha.
-    # Đặt nét trái ở ô cha giúp cạnh trái luôn hiển thị khi mở/in bằng Word.
-    set_cell_border(container_cell, left=b_solid, top=b_none,
-                    right=b_none, bottom=b_none)
-    set_cell_margins(container_cell, top=0, bottom=0, left=0, right=0)
-
-    # Một bảng vỏ chỉ có MỘT hàng/MỘT ô: Word không thể tách tiêu đề
-    # khỏi thân thẻ khi hàng ngoài cũng được khóa cantSplit.
-    shell = container_cell.add_table(rows=1, cols=1)
-    shell.alignment = WD_TABLE_ALIGNMENT.CENTER
-    shell.autofit = False
-    shell_row = shell.rows[0]
-    prevent_row_split(shell_row)
-    shell_cell = shell_row.cells[0]
-    set_cell_width_dxa(shell_cell, img_cell_w + txt_cell_w)
-    # Cạnh trái do ô cha vẽ để tránh Word làm mất nét ở bảng lồng.
-    set_cell_border(shell_cell, top=b_solid, left=b_none,
-                    right=b_solid, bottom=b_solid)
-    set_cell_margins(shell_cell, top=0, bottom=0, left=0, right=0)
-    shell_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-
-    p1 = shell_cell.paragraphs[0]
-    _set_paragraph_compact(p1)
-    p1.paragraph_format.line_spacing = 1.0
-    p1.paragraph_format.space_before = Pt(2)
-    _set_run_font(p1.add_run("TRUNG TÂM GDNN VÀ SHLX"), 10.5)
-
-    p2 = shell_cell.add_paragraph()
-    _set_paragraph_compact(p2)
-    p2.paragraph_format.line_spacing = 1.0
-    p2.paragraph_format.space_after = Pt(2)
-    _set_run_font(p2.add_run("NGUYỄN TRÌNH"), 10.5)
-    pPr = p2._p.get_or_add_pPr()
-    pBdr = OxmlElement("w:pBdr")
-    bottom = OxmlElement("w:bottom")
-    bottom.set(qn("w:val"), "single")
-    bottom.set(qn("w:sz"), "8")
-    bottom.set(qn("w:color"), "000000")
-    bottom.set(qn("w:space"), "2")
-    pBdr.append(bottom)
-    pPr.append(pBdr)
-
-    # Bảng thân ảnh/chữ chỉ có một hàng, nằm bên trong ô vỏ của thẻ.
-    body = shell_cell.add_table(rows=1, cols=2)
-    body.alignment = WD_TABLE_ALIGNMENT.CENTER
-    body.autofit = False
-    set_fixed_table_layout(body, [img_cell_w, txt_cell_w])
-    body_row = body.rows[0]
-    prevent_row_split(body_row)
-    set_exact_row_height(body_row, body_h)
-    img_cell, txt_cell = body_row.cells
-    set_cell_width_dxa(img_cell, img_cell_w)
-    set_cell_width_dxa(txt_cell, txt_cell_w)
-    set_cell_border(img_cell, left=b_none, right=b_solid, top=b_none, bottom=b_none)
-    set_cell_border(txt_cell, left=b_none, right=b_none, top=b_none, bottom=b_none)
-    set_cell_margins(img_cell, top=0, bottom=0, left=0, right=0)
-    set_cell_margins(txt_cell, top=40, bottom=40, left=50, right=50)
-    img_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-    txt_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-
-    p_img = img_cell.paragraphs[0]
-    _set_paragraph_compact(p_img)
-    p_img.paragraph_format.line_spacing = 1.0
-    p_img.paragraph_format.space_before = Pt(0)
-    p_img.paragraph_format.space_after = Pt(0)
-    p_img.paragraph_format.left_indent = Pt(0)
-    p_img.paragraph_format.right_indent = Pt(0)
-    if student.get("image") is not None:
-        img_buf = io.BytesIO()
-        student["image"].save(img_buf, format="PNG")
-        img_buf.seek(0)
-        p_img.add_run().add_picture(img_buf, width=Cm(pic_w), height=Cm(pic_h))
-    else:
-        r_noimg = p_img.add_run("(Chưa có ảnh)")
-        r_noimg.font.name = "Times New Roman"
-        r_noimg.font.size = Pt(9)
-        r_noimg.italic = True
-
-    full_name = str(student["name"])
-    hang_text = (clean_course_label(course_override)
-                 if course_override.strip()
-                 else clean_course_label(student["course"]))
-    p_t1 = txt_cell.paragraphs[0]
-    _set_paragraph_compact(p_t1)
-    p_t1.paragraph_format.space_after = Pt(8)
-    p_t1.paragraph_format.line_spacing = 1.0
-    _set_run_font(p_t1.add_run("HỌC VIÊN TẬP LÁI XE"), 13.5)
-
-    name_font_pt = 15.0 if len(full_name) <= 17 else (13.0 if len(full_name) <= 22 else 11.5)
-    p_t2 = txt_cell.add_paragraph()
-    _set_paragraph_compact(p_t2)
-    p_t2.paragraph_format.space_after = Pt(8)
-    p_t2.paragraph_format.line_spacing = 1.0
-    _set_run_font(p_t2.add_run(full_name), name_font_pt)
-
-    hang_full = f"TẬP LÁI XE HẠNG: {hang_text}"
-    hang_font_pt = 12.5 if len(hang_full) <= 23 else 11.0
-    p_t3 = txt_cell.add_paragraph()
-    _set_paragraph_compact(p_t3)
-    p_t3.paragraph_format.line_spacing = 1.0
-    _set_run_font(p_t3.add_run(hang_full), hang_font_pt)
-    prevent_row_split(body_row)
-    prevent_row_split(shell_row)
-
 def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
-    """
-    Xuất Word theo từng trang, tối đa 8 thẻ/trang (2 cột x 4 hàng).
-    Mỗi thẻ là một bảng con nằm trong một ô của bảng bố cục ngoài,
-    đồng thời khóa hàng để Word không thể tách đầu thẻ và thân thẻ.
-    """
     doc = docx.Document()
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)
@@ -534,78 +325,145 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     sec.bottom_margin = Cm(0.75)
     sec.left_margin = Cm(0.8)
     sec.right_margin = Cm(0.8)
-    sec.header_distance = Cm(0.3)
-    sec.footer_distance = Cm(0.3)
 
     img_cell_w = 3.04
     txt_cell_w = 6.26
     card_w = img_cell_w + txt_cell_w
     gap_w = 0.80
     body_h = 4.60
-    # Ảnh phủ kín toàn bộ ô ảnh; tỷ lệ crop được đồng bộ đúng với kích thước in.
-    pic_w = 3.04
-    pic_h = 4.60
-    card_total_h = 1.15 + body_h
+
+    pic_w = 2.92
+    pic_h = 4.46
+
+    table = doc.add_table(rows=0, cols=5)
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    set_fixed_table_layout(table, [img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w])
 
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
     b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
 
-    # Mỗi trang tối đa 8 học viên. Chủ động ngắt trang giữa các nhóm,
-    # tránh để Word tự dồn một phần thẻ sang trang kế tiếp.
-    page_size = 8
-    pages = [cards_data[i:i + page_size] for i in range(0, len(cards_data), page_size)]
+    for i in range(0, len(cards_data), 2):
+        r_head = table.add_row()
+        r_body = table.add_row()
+        prevent_row_split(r_head)
+        prevent_row_split(r_body)
+        set_exact_row_height(r_head, 1.15)
+        set_exact_row_height(r_body, body_h)
 
-    for page_index, page_cards in enumerate(pages):
-        if page_index > 0:
-            doc.add_page_break()
+        set_cell_width_dxa(r_head.cells[2], gap_w)
+        set_cell_width_dxa(r_body.cells[2], gap_w)
+        set_cell_border(r_head.cells[2], top=b_none, bottom=b_none, left=b_none, right=b_none)
+        set_cell_border(r_body.cells[2], top=b_none, bottom=b_none, left=b_none, right=b_none)
 
-        outer = doc.add_table(rows=0, cols=3)
-        outer.alignment = WD_TABLE_ALIGNMENT.CENTER
-        outer.autofit = False
-        set_fixed_table_layout(outer, [card_w, gap_w, card_w])
+        for pair_idx, start_col in enumerate([0, 3]):
+            item_idx = i + pair_idx
+            c_h_left = r_head.cells[start_col]
+            c_h_right = r_head.cells[start_col + 1]
+            c_img = r_body.cells[start_col]
+            c_txt = r_body.cells[start_col + 1]
 
-        # Bảng ngoài không có viền; mỗi hàng chứa trọn hai thẻ.
-        for row_index in range(4):
-            row = outer.add_row()
-            prevent_row_split(row)
-            set_min_row_height(row, card_total_h)
+            if item_idx >= len(cards_data):
+                set_cell_width_dxa(c_h_left, img_cell_w)
+                set_cell_width_dxa(c_h_right, txt_cell_w)
+                set_cell_width_dxa(c_img, img_cell_w)
+                set_cell_width_dxa(c_txt, txt_cell_w)
+                for c_empty in (c_h_left, c_h_right, c_img, c_txt):
+                    set_cell_border(c_empty, top=b_none, bottom=b_none, left=b_none, right=b_none)
+                continue
 
-            left_cell, gap_cell, right_cell = row.cells
-            for cell, width in ((left_cell, card_w),
-                                (gap_cell, gap_w),
-                                (right_cell, card_w)):
-                set_cell_width_dxa(cell, width)
-                set_cell_border(cell, top=b_none, bottom=b_none,
-                                left=b_none, right=b_none)
-                set_cell_margins(cell, top=0, bottom=0, left=0, right=0)
-                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            c_head = c_h_left.merge(c_h_right)
+            set_cell_width_dxa(c_head, card_w)
+            set_cell_width_dxa(c_img, img_cell_w)
+            set_cell_width_dxa(c_txt, txt_cell_w)
 
-            left_idx = row_index * 2
-            right_idx = left_idx + 1
+            student = cards_data[item_idx]
+            full_name = student["name"]
+            hang_text = clean_course_label(course_override) if course_override.strip() else clean_course_label(student["course"])
 
-            if left_idx < len(page_cards):
-                _add_card_to_cell(
-                    left_cell, page_cards[left_idx], course_override,
-                    img_cell_w, txt_cell_w, pic_w, pic_h,
-                    body_h, b_solid, b_none
-                )
-            if right_idx < len(page_cards):
-                _add_card_to_cell(
-                    right_cell, page_cards[right_idx], course_override,
-                    img_cell_w, txt_cell_w, pic_w, pic_h,
-                    body_h, b_solid, b_none
-                )
+            set_cell_border(c_head, top=b_solid, left=b_solid, right=b_solid, bottom=b_solid)
+            set_cell_margins(c_head, top=20, bottom=20, left=40, right=40)
+            c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
-            # Khoảng cách dọc giữa các hàng thẻ, không tạo đường viền.
-            if row_index < 3:
-                gap_row = outer.add_row()
-                prevent_row_split(gap_row)
-                set_exact_row_height(gap_row, 0.28)
-                for cell, width in zip(gap_row.cells, [card_w, gap_w, card_w]):
-                    set_cell_width_dxa(cell, width)
-                    set_cell_border(cell, top=b_none, bottom=b_none,
-                                    left=b_none, right=b_none)
-                    set_cell_margins(cell, top=0, bottom=0, left=0, right=0)
+            p1 = c_head.paragraphs[0]
+            p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p1.paragraph_format.space_before = Pt(0)
+            p1.paragraph_format.space_after = Pt(1)
+            p1.paragraph_format.line_spacing = 1.05
+            r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
+            r1.font.name = "Times New Roman"
+            r1.font.size = Pt(10.5)
+            r1.bold = True
+
+            p2 = c_head.add_paragraph()
+            p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p2.paragraph_format.space_before = Pt(0)
+            p2.paragraph_format.space_after = Pt(0)
+            p2.paragraph_format.line_spacing = 1.05
+            r2 = p2.add_run("NGUYỄN TRÌNH")
+            r2.font.name = "Times New Roman"
+            r2.font.size = Pt(10.5)
+            r2.bold = True
+
+            set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
+            set_cell_margins(c_img, top=25, bottom=25, left=25, right=25)
+            c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+
+            p_img = c_img.paragraphs[0]
+            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_img.paragraph_format.space_before = Pt(0)
+            p_img.paragraph_format.space_after = Pt(0)
+            p_img.paragraph_format.line_spacing = 1.0
+            if student["image"] is not None:
+                img_buf = io.BytesIO()
+                student["image"].save(img_buf, format="PNG")
+                img_buf.seek(0)
+                p_img.add_run().add_picture(img_buf, width=Cm(pic_w), height=Cm(pic_h))
+            else:
+                r_noimg = p_img.add_run("(Chưa có ảnh)")
+                r_noimg.font.size = Pt(9)
+                r_noimg.italic = True
+
+            set_cell_border(c_txt, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
+            set_cell_margins(c_txt, top=40, bottom=40, left=50, right=50)
+            c_txt.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+
+            p_t1 = c_txt.paragraphs[0]
+            p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_t1.paragraph_format.space_before = Pt(0)
+            p_t1.paragraph_format.space_after = Pt(8)
+            rt1 = p_t1.add_run("HỌC VIÊN TẬP LÁI XE")
+            rt1.font.name = "Times New Roman"
+            rt1.font.size = Pt(13.5)
+            rt1.bold = True
+
+            name_font_pt = 15.0 if len(full_name) <= 17 else (13.0 if len(full_name) <= 22 else 11.5)
+            p_t2 = c_txt.add_paragraph()
+            p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_t2.paragraph_format.space_before = Pt(0)
+            p_t2.paragraph_format.space_after = Pt(8)
+            rt2 = p_t2.add_run(full_name)
+            rt2.font.name = "Times New Roman"
+            rt2.font.size = Pt(name_font_pt)
+            rt2.bold = True
+            rt2.font.color.rgb = RGBColor(0, 0, 0)
+
+            hang_full = f"TẬP LÁI XE HẠNG: {hang_text}"
+            hang_font_pt = 12.5 if len(hang_full) <= 23 else 11.0
+            p_t3 = c_txt.add_paragraph()
+            p_t3.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_t3.paragraph_format.space_before = Pt(0)
+            p_t3.paragraph_format.space_after = Pt(0)
+            rt3 = p_t3.add_run(hang_full)
+            rt3.font.name = "Times New Roman"
+            rt3.font.size = Pt(hang_font_pt)
+            rt3.bold = True
+
+        r_gap = table.add_row()
+        set_exact_row_height(r_gap, 0.28)
+        for col_i, w_val in enumerate([img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w]):
+            set_cell_width_dxa(r_gap.cells[col_i], w_val)
+            set_cell_border(r_gap.cells[col_i], top=b_none, bottom=b_none, left=b_none, right=b_none)
 
     out = io.BytesIO()
     doc.save(out)
@@ -616,7 +474,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
 # 5. GIAO DIỆN STREAMLIT
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Crop ảnh ngay; chỉ xoay/nắn khi phát hiện ảnh nghiêng")
+st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Xoay thẳng & Crop lọt lòng chuẩn khung Nguyễn Trình")
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
@@ -625,7 +483,7 @@ with st.sidebar:
         value="",
         placeholder="Ví dụ: CE-16 hoặc B01-K19"
     )
-    auto_trim = st.checkbox("Tự động crop viền; chỉ xoay/nắn khi ảnh bị nghiêng", value=True)
+    auto_trim = st.checkbox("Tự động cắt viền scan & xoay thẳng ảnh xéo", value=True)
     face_center = st.checkbox("Tự động nhận diện khuôn mặt để căn chuẩn", value=True)
     only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
 
@@ -656,77 +514,27 @@ with col2:
         accept_multiple_files=True
     )
 
-
 image_dict_exact = {}
 image_dict_no_accent = {}
 
 if uploaded_files:
-    MAX_IMAGE_FILES = 400
-    MAX_SINGLE_IMAGE_BYTES = 20 * 1024 * 1024
-    MAX_TOTAL_IMAGE_BYTES = 250 * 1024 * 1024
-    loaded_count = 0
-    total_bytes = 0
-    skipped_files = []
-
-    def add_image_bytes(base_name: str, data: bytes):
-        nonlocal_dummy = None
-        norm = normalize_name(base_name)
-        image_dict_exact[norm] = (base_name, data)
-        image_dict_no_accent[remove_accents(norm)] = (base_name, data)
-
     for uf in uploaded_files:
         if uf.name.lower().endswith(".zip"):
-            try:
-                with zipfile.ZipFile(uf) as z:
-                    for info in z.infolist():
-                        if info.is_dir():
-                            continue
-                        zname = info.filename
-                        if not zname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                            continue
+            with zipfile.ZipFile(uf) as z:
+                for zname in z.namelist():
+                    if zname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and not os.path.basename(zname).startswith("."):
                         base_name = os.path.basename(zname)
-                        if not base_name or base_name.startswith(".") or "__MACOSX" in zname:
-                            continue
-                        if loaded_count >= MAX_IMAGE_FILES:
-                            skipped_files.append("Đã chạm giới hạn 400 ảnh")
-                            break
-                        if info.file_size > MAX_SINGLE_IMAGE_BYTES or total_bytes + info.file_size > MAX_TOTAL_IMAGE_BYTES:
-                            skipped_files.append(f"{base_name}: vượt giới hạn dung lượng")
-                            continue
-                        data = z.read(info)
-                        # Verify image header safely; defer full processing until matched.
-                        try:
-                            with Image.open(io.BytesIO(data)) as test_im:
-                                test_im.verify()
-                        except Exception:
-                            skipped_files.append(f"{base_name}: file ảnh lỗi")
-                            continue
-                        add_image_bytes(base_name, data)
-                        loaded_count += 1
-                        total_bytes += len(data)
-            except zipfile.BadZipFile:
-                skipped_files.append(f"{uf.name}: ZIP không hợp lệ")
+                        norm = normalize_name(base_name)
+                        pil = Image.open(io.BytesIO(z.read(zname)))
+                        image_dict_exact[norm] = (base_name, pil)
+                        image_dict_no_accent[remove_accents(norm)] = (base_name, pil)
         else:
-            if loaded_count >= MAX_IMAGE_FILES:
-                skipped_files.append("Đã chạm giới hạn 400 ảnh")
-                continue
-            data = uf.getvalue()
-            if len(data) > MAX_SINGLE_IMAGE_BYTES or total_bytes + len(data) > MAX_TOTAL_IMAGE_BYTES:
-                skipped_files.append(f"{uf.name}: vượt giới hạn dung lượng")
-                continue
-            try:
-                with Image.open(io.BytesIO(data)) as test_im:
-                    test_im.verify()
-            except Exception:
-                skipped_files.append(f"{uf.name}: file ảnh lỗi")
-                continue
-            add_image_bytes(uf.name, data)
-            loaded_count += 1
-            total_bytes += len(data)
+            norm = normalize_name(uf.name)
+            pil = Image.open(uf)
+            image_dict_exact[norm] = (uf.name, pil)
+            image_dict_no_accent[remove_accents(norm)] = (uf.name, pil)
 
     st.info(f"📸 Đã nạp **{len(image_dict_exact)}** ảnh học viên sẵn sàng ghép tự động.")
-    if skipped_files:
-        st.warning("Một số ảnh đã bỏ qua để tránh treo ứng dụng: " + "; ".join(skipped_files[:8]))
 
 if not df_students.empty:
     st.divider()
@@ -734,38 +542,30 @@ if not df_students.empty:
 
     cards_data = []
     matched_count = 0
-    progress = st.progress(0, text="Đang ghép ảnh học viên...")
-    total_students = max(1, len(df_students))
-    error_rows = []
 
-    for pos, (_, row) in enumerate(df_students.iterrows(), start=1):
+    for _, row in df_students.iterrows():
         st_name = row["Họ và tên"]
         st_course = row["Hạng_Khóa"]
         norm_st = normalize_name(st_name)
 
         matched_entry = image_dict_exact.get(norm_st) or image_dict_no_accent.get(remove_accents(norm_st))
         if matched_entry:
-            raw_filename, raw_bytes = matched_entry
-            try:
-                processed_bytes = process_image_cached(raw_bytes, auto_trim, face_center)
-                cropped_pil = Image.open(io.BytesIO(processed_bytes)).copy()
-                matched_count += 1
-                cards_data.append({
-                    "name": st_name,
-                    "course": st_course,
-                    "file": raw_filename,
-                    "image": cropped_pil,
-                    "status": "✅ Đã ghép"
-                })
-            except Exception as exc:
-                error_rows.append(f"{st_name}: {type(exc).__name__}")
-                cards_data.append({
-                    "name": st_name,
-                    "course": st_course,
-                    "file": raw_filename,
-                    "image": None,
-                    "status": "⚠️ Lỗi xử lý ảnh"
-                })
+            matched_count += 1
+            raw_filename, raw_pil = matched_entry
+            cropped_pil = auto_straighten_and_crop(
+                raw_pil,
+                target_w_px=584,
+                target_h_px=892,
+                auto_trim_scan=auto_trim,
+                face_center=face_center
+            )
+            cards_data.append({
+                "name": st_name,
+                "course": st_course,
+                "file": raw_filename,
+                "image": cropped_pil,
+                "status": "✅ Đã ghép"
+            })
         else:
             if not only_matched:
                 cards_data.append({
@@ -775,10 +575,6 @@ if not df_students.empty:
                     "image": None,
                     "status": "⚠️ Thiếu ảnh"
                 })
-        progress.progress(pos / total_students, text=f"Đang xử lý {pos}/{len(df_students)} học viên...")
-    progress.empty()
-    if error_rows:
-        st.warning("Không xử lý được một số ảnh, ứng dụng vẫn tiếp tục: " + "; ".join(error_rows[:10]))
 
     c_stat1, c_stat2, c_stat3 = st.columns(3)
     c_stat1.metric("Tổng học viên trong Excel", len(df_students))
@@ -799,18 +595,14 @@ if not df_students.empty:
 
     preview_items = [c for c in cards_data if c["image"] is not None][:6]
     if preview_items:
-        st.write("**Xem trước ảnh sau khi crop; ảnh nghiêng mới được tự động nắn thẳng:**")
+        st.write("**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn khung thẻ:**")
         cols = st.columns(len(preview_items))
         for col, item in zip(cols, preview_items):
             with col:
                 st.image(item["image"], caption=f"{item['name']}\n({clean_course_label(course_override) if course_override.strip() else clean_course_label(item['course'])})", use_container_width=True)
 
     if cards_data:
-        try:
-            docx_bytes = build_cards_docx(cards_data, course_override=course_override)
-        except Exception as exc:
-            st.error(f"Không tạo được file Word: {type(exc).__name__}: {exc}")
-            st.stop()
+        docx_bytes = build_cards_docx(cards_data, course_override=course_override)
         out_name = f"THE_HOC_VIEN_{(course_override or selected_sheet).replace(' ', '_')}.docx"
         st.download_button(
             label="📥 TẢI FILE WORD (.DOCX) ĐỂ IN THẺ NGAY",

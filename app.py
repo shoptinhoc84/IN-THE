@@ -50,6 +50,7 @@ def clean_course_label(raw_val: str) -> str:
 # ==========================================
 # 2. TỰ ĐỘNG XOAY THẲNG & CROP CHUẨN KHUNG ẢNH THẺ
 # ==========================================
+@st.cache_resource(show_spinner=False)
 def load_face_cascade():
     data_obj = getattr(cv2, "data", None)
     cascade_dir = getattr(data_obj, "haarcascades", None) if data_obj is not None else None
@@ -70,14 +71,24 @@ def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
 
-def detect_inner_photo_rect(img: np.ndarray):
-    h, w = img.shape[:2]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    edges = cv2.Canny(blur, 30, 100)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+def detect_inner_photo_rect(img: np.ndarray):
+    """Detect the printed photo boundary on a thumbnail, then map coordinates back."""
+    h, w = img.shape[:2]
+    max_side = 1200
+    scale = min(1.0, max_side / float(max(h, w)))
+    if scale < 1.0:
+        small = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))),
+                           interpolation=cv2.INTER_AREA)
+    else:
+        small = img
+
+    sh, sw = small.shape[:2]
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    edges = cv2.Canny(blur, 45, 130)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=1)
 
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best_rect = None
@@ -85,12 +96,26 @@ def detect_inner_photo_rect(img: np.ndarray):
     for c in contours:
         x, y, bw, bh = cv2.boundingRect(c)
         area = bw * bh
-        ratio = area / float(w * h)
+        ratio = area / float(max(sw * sh, 1))
         aspect = bw / float(max(bh, 1))
-        if 0.25 < ratio < 0.92 and 0.50 < aspect < 0.95 and area > best_area:
+        if 0.25 < ratio < 0.96 and 0.50 < aspect < 0.95 and area > best_area:
             best_area = area
-            best_rect = (c, (x, y, bw, bh))
-    return best_rect
+            best_rect = (x, y, bw, bh)
+
+    if best_rect is None:
+        return None
+    x, y, bw, bh = best_rect
+    inv = 1.0 / scale
+    x, y, bw, bh = [int(round(v * inv)) for v in (x, y, bw, bh)]
+    x = max(0, min(x, w - 1))
+    y = max(0, min(y, h - 1))
+    bw = max(1, min(bw, w - x))
+    bh = max(1, min(bh, h - y))
+    # Rebuild a simple rectangle contour in original coordinates for minAreaRect.
+    contour = np.array([[[x, y]], [[x + bw, y]], [[x + bw, y + bh]], [[x, y + bh]]],
+                       dtype=np.int32)
+    return (contour, (x, y, bw, bh))
+
 
 def auto_straighten_and_crop(
     pil_img: Image.Image,
@@ -99,14 +124,17 @@ def auto_straighten_and_crop(
     auto_trim_scan=True,
     face_center=True
 ) -> Image.Image:
-    img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    """Process at bounded resolution to avoid memory spikes on large scans."""
+    pil_img = pil_img.convert("RGB")
+    pil_img.thumbnail((1800, 2400), Image.Resampling.LANCZOS)
+    img = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
 
     if auto_trim_scan:
         found = detect_inner_photo_rect(img)
         if found is not None:
-            c, (x, y, bw, bh) = found
-            rect = cv2.minAreaRect(c)
+            contour, (x, y, bw, bh) = found
+            rect = cv2.minAreaRect(contour)
             (_, _), (rw, rh), angle = rect
             skew = angle if rw < rh else angle + 90
             if skew > 45:
@@ -114,30 +142,19 @@ def auto_straighten_and_crop(
             elif skew < -45:
                 skew += 90
 
-            # Ảnh gần như ngay: giữ nguyên, chỉ crop viền.
-            # Chỉ deskew khi góc nghiêng đủ rõ để tránh xoay ảnh thẳng do nhiễu scan.
-            DESKEW_THRESHOLD_DEG = 0.8
-            if DESKEW_THRESHOLD_DEG < abs(skew) <= 25.0:
+            # Only deskew a clearly tilted scan; leave upright portraits untouched.
+            if 0.8 < abs(skew) <= 15.0:
                 img = rotate_image_white_bg(img, skew)
-                found2 = detect_inner_photo_rect(img)
-                if found2 is not None:
-                    _, (x, y, bw, bh) = found2
-                else:
-                    # Không dùng tọa độ khung cũ sau khi xoay nếu không nhận diện lại được.
-                    found = None
+                found = detect_inner_photo_rect(img)
 
             if found is not None:
-                h, w = img.shape[:2]
-                # Cắt bỏ phần viền giấy/khung scan nằm bên trong ảnh thẻ.
-                # Các ảnh scan mẫu có viền trắng dày hơn 1%; trim 5.5% dọc
-                # và 3% ngang để loại bỏ mép giấy nhưng vẫn giữ đầu-vai.
-                pad_x = int(bw * 0.03)
-                pad_y = int(bh * 0.055)
-                x1 = max(0, x + pad_x)
-                y1 = max(0, y + pad_y)
-                x2 = min(w, x + bw - pad_x)
-                y2 = min(h, y + bh - pad_y)
-                if (x2 - x1) > 60 and (y2 - y1) > 60:
+                _, (x, y, bw, bh) = found
+                # Small safety inset removes only the printed frame edge.
+                pad_x = int(bw * 0.008)
+                pad_y = int(bh * 0.008)
+                x1, y1 = max(0, x + pad_x), max(0, y + pad_y)
+                x2, y2 = min(w, x + bw - pad_x), min(h, y + bh - pad_y)
+                if x2 - x1 > 80 and y2 - y1 > 80:
                     img = img[y1:y2, x1:x2]
 
     ch, cw = img.shape[:2]
@@ -147,49 +164,80 @@ def auto_straighten_and_crop(
     if face_center:
         face_cascade = load_face_cascade()
         if face_cascade is not None:
-            f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            # Face detection runs on a smaller copy, never the full scan.
+            max_face_side = 900
+            face_scale = min(1.0, max_face_side / float(max(ch, cw)))
+            if face_scale < 1.0:
+                detect_img = cv2.resize(
+                    img,
+                    (max(1, int(cw * face_scale)), max(1, int(ch * face_scale))),
+                    interpolation=cv2.INTER_AREA
+                )
+            else:
+                detect_img = img
+            f_gray = cv2.cvtColor(detect_img, cv2.COLOR_BGR2GRAY)
             faces = face_cascade.detectMultiScale(
-                f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
+                f_gray,
+                scaleFactor=1.12,
+                minNeighbors=5,
+                minSize=(max(24, int(detect_img.shape[1] * 0.10)),
+                         max(24, int(detect_img.shape[0] * 0.10)))
             )
             if len(faces) > 0:
                 fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+                inv = 1.0 / face_scale
+                fx, fy, fw, fh = [int(round(v * inv)) for v in (fx, fy, fw, fh)]
                 face_cx = fx + fw / 2.0
                 face_cy = fy + fh * 0.45
 
-                # Crop gần hơn một chút quanh khuôn mặt để ảnh phủ khung tốt hơn,
-                # nhưng vẫn giữ đủ phần cổ và vai.
-                ideal_h = int(fh * 2.20)
+                # Portrait framing: retain head, neck and shoulders without distorting.
+                ideal_h = int(fh * 2.55)
                 ideal_w = int(ideal_h * target_ratio)
-
                 if ideal_w > cw or ideal_h > ch:
-                    if cw / float(ch) > target_ratio:
+                    if cw / float(max(ch, 1)) > target_ratio:
                         crop_h = ch
-                        crop_w = int(crop_h * target_ratio)
+                        crop_w = min(cw, int(crop_h * target_ratio))
                     else:
                         crop_w = cw
-                        crop_h = int(crop_w / target_ratio)
+                        crop_h = min(ch, int(crop_w / target_ratio))
                 else:
-                    crop_w = ideal_w
-                    crop_h = ideal_h
+                    crop_w, crop_h = ideal_w, ideal_h
 
                 x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
-                y1 = int(np.clip(face_cy - crop_h * 0.40, 0, max(0, ch - crop_h)))
+                # Put the face a little above center to leave natural shoulder space.
+                y1 = int(np.clip(face_cy - crop_h * 0.34, 0, max(0, ch - crop_h)))
                 cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
 
-    if cropped is None:
-        if cw / float(ch) > target_ratio:
+    if cropped is None or cropped.size == 0:
+        if cw / float(max(ch, 1)) > target_ratio:
             crop_h = ch
-            crop_w = int(crop_h * target_ratio)
-            x1 = (cw - crop_w) // 2
+            crop_w = max(1, int(crop_h * target_ratio))
+            x1 = max(0, (cw - crop_w) // 2)
             cropped = img[:, x1:x1 + crop_w]
         else:
             crop_w = cw
-            crop_h = int(crop_w / target_ratio)
-            y1 = (ch - crop_h) // 2
+            crop_h = max(1, int(crop_w / target_ratio))
+            y1 = max(0, (ch - crop_h) // 2)
             cropped = img[y1:y1 + crop_h, :]
 
-    resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
+    resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_AREA if cropped.shape[1] > target_w_px else cv2.INTER_CUBIC)
     return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
+
+
+@st.cache_data(show_spinner=False, max_entries=96)
+def process_image_cached(image_bytes: bytes, auto_trim_scan: bool, face_center: bool) -> bytes:
+    """Cache processed photo bytes so Streamlit reruns do not reprocess all photos."""
+    with Image.open(io.BytesIO(image_bytes)) as im:
+        result = auto_straighten_and_crop(
+            im,
+            target_w_px=608,
+            target_h_px=920,
+            auto_trim_scan=auto_trim_scan,
+            face_center=face_center
+        )
+        buf = io.BytesIO()
+        result.save(buf, format="JPEG", quality=92, optimize=True)
+        return buf.getvalue()
 
 # ==========================================
 # 3. ĐỌC FILE EXCEL LINH HOẠT
@@ -608,27 +656,77 @@ with col2:
         accept_multiple_files=True
     )
 
+
 image_dict_exact = {}
 image_dict_no_accent = {}
 
 if uploaded_files:
+    MAX_IMAGE_FILES = 400
+    MAX_SINGLE_IMAGE_BYTES = 20 * 1024 * 1024
+    MAX_TOTAL_IMAGE_BYTES = 250 * 1024 * 1024
+    loaded_count = 0
+    total_bytes = 0
+    skipped_files = []
+
+    def add_image_bytes(base_name: str, data: bytes):
+        nonlocal_dummy = None
+        norm = normalize_name(base_name)
+        image_dict_exact[norm] = (base_name, data)
+        image_dict_no_accent[remove_accents(norm)] = (base_name, data)
+
     for uf in uploaded_files:
         if uf.name.lower().endswith(".zip"):
-            with zipfile.ZipFile(uf) as z:
-                for zname in z.namelist():
-                    if zname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and not os.path.basename(zname).startswith("."):
+            try:
+                with zipfile.ZipFile(uf) as z:
+                    for info in z.infolist():
+                        if info.is_dir():
+                            continue
+                        zname = info.filename
+                        if not zname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                            continue
                         base_name = os.path.basename(zname)
-                        norm = normalize_name(base_name)
-                        pil = Image.open(io.BytesIO(z.read(zname)))
-                        image_dict_exact[norm] = (base_name, pil)
-                        image_dict_no_accent[remove_accents(norm)] = (base_name, pil)
+                        if not base_name or base_name.startswith(".") or "__MACOSX" in zname:
+                            continue
+                        if loaded_count >= MAX_IMAGE_FILES:
+                            skipped_files.append("Đã chạm giới hạn 400 ảnh")
+                            break
+                        if info.file_size > MAX_SINGLE_IMAGE_BYTES or total_bytes + info.file_size > MAX_TOTAL_IMAGE_BYTES:
+                            skipped_files.append(f"{base_name}: vượt giới hạn dung lượng")
+                            continue
+                        data = z.read(info)
+                        # Verify image header safely; defer full processing until matched.
+                        try:
+                            with Image.open(io.BytesIO(data)) as test_im:
+                                test_im.verify()
+                        except Exception:
+                            skipped_files.append(f"{base_name}: file ảnh lỗi")
+                            continue
+                        add_image_bytes(base_name, data)
+                        loaded_count += 1
+                        total_bytes += len(data)
+            except zipfile.BadZipFile:
+                skipped_files.append(f"{uf.name}: ZIP không hợp lệ")
         else:
-            norm = normalize_name(uf.name)
-            pil = Image.open(uf)
-            image_dict_exact[norm] = (uf.name, pil)
-            image_dict_no_accent[remove_accents(norm)] = (uf.name, pil)
+            if loaded_count >= MAX_IMAGE_FILES:
+                skipped_files.append("Đã chạm giới hạn 400 ảnh")
+                continue
+            data = uf.getvalue()
+            if len(data) > MAX_SINGLE_IMAGE_BYTES or total_bytes + len(data) > MAX_TOTAL_IMAGE_BYTES:
+                skipped_files.append(f"{uf.name}: vượt giới hạn dung lượng")
+                continue
+            try:
+                with Image.open(io.BytesIO(data)) as test_im:
+                    test_im.verify()
+            except Exception:
+                skipped_files.append(f"{uf.name}: file ảnh lỗi")
+                continue
+            add_image_bytes(uf.name, data)
+            loaded_count += 1
+            total_bytes += len(data)
 
     st.info(f"📸 Đã nạp **{len(image_dict_exact)}** ảnh học viên sẵn sàng ghép tự động.")
+    if skipped_files:
+        st.warning("Một số ảnh đã bỏ qua để tránh treo ứng dụng: " + "; ".join(skipped_files[:8]))
 
 if not df_students.empty:
     st.divider()
@@ -636,30 +734,38 @@ if not df_students.empty:
 
     cards_data = []
     matched_count = 0
+    progress = st.progress(0, text="Đang ghép ảnh học viên...")
+    total_students = max(1, len(df_students))
+    error_rows = []
 
-    for _, row in df_students.iterrows():
+    for pos, (_, row) in enumerate(df_students.iterrows(), start=1):
         st_name = row["Họ và tên"]
         st_course = row["Hạng_Khóa"]
         norm_st = normalize_name(st_name)
 
         matched_entry = image_dict_exact.get(norm_st) or image_dict_no_accent.get(remove_accents(norm_st))
         if matched_entry:
-            matched_count += 1
-            raw_filename, raw_pil = matched_entry
-            cropped_pil = auto_straighten_and_crop(
-                raw_pil,
-                target_w_px=608,
-                target_h_px=920,
-                auto_trim_scan=auto_trim,
-                face_center=face_center
-            )
-            cards_data.append({
-                "name": st_name,
-                "course": st_course,
-                "file": raw_filename,
-                "image": cropped_pil,
-                "status": "✅ Đã ghép"
-            })
+            raw_filename, raw_bytes = matched_entry
+            try:
+                processed_bytes = process_image_cached(raw_bytes, auto_trim, face_center)
+                cropped_pil = Image.open(io.BytesIO(processed_bytes)).copy()
+                matched_count += 1
+                cards_data.append({
+                    "name": st_name,
+                    "course": st_course,
+                    "file": raw_filename,
+                    "image": cropped_pil,
+                    "status": "✅ Đã ghép"
+                })
+            except Exception as exc:
+                error_rows.append(f"{st_name}: {type(exc).__name__}")
+                cards_data.append({
+                    "name": st_name,
+                    "course": st_course,
+                    "file": raw_filename,
+                    "image": None,
+                    "status": "⚠️ Lỗi xử lý ảnh"
+                })
         else:
             if not only_matched:
                 cards_data.append({
@@ -669,6 +775,10 @@ if not df_students.empty:
                     "image": None,
                     "status": "⚠️ Thiếu ảnh"
                 })
+        progress.progress(pos / total_students, text=f"Đang xử lý {pos}/{len(df_students)} học viên...")
+    progress.empty()
+    if error_rows:
+        st.warning("Không xử lý được một số ảnh, ứng dụng vẫn tiếp tục: " + "; ".join(error_rows[:10]))
 
     c_stat1, c_stat2, c_stat3 = st.columns(3)
     c_stat1.metric("Tổng học viên trong Excel", len(df_students))
@@ -696,7 +806,11 @@ if not df_students.empty:
                 st.image(item["image"], caption=f"{item['name']}\n({clean_course_label(course_override) if course_override.strip() else clean_course_label(item['course'])})", use_container_width=True)
 
     if cards_data:
-        docx_bytes = build_cards_docx(cards_data, course_override=course_override)
+        try:
+            docx_bytes = build_cards_docx(cards_data, course_override=course_override)
+        except Exception as exc:
+            st.error(f"Không tạo được file Word: {type(exc).__name__}: {exc}")
+            st.stop()
         out_name = f"THE_HOC_VIEN_{(course_override or selected_sheet).replace(' ', '_')}.docx"
         st.download_button(
             label="📥 TẢI FILE WORD (.DOCX) ĐỂ IN THẺ NGAY",

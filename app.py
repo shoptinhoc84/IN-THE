@@ -128,10 +128,11 @@ def auto_straighten_and_crop(
 
             if found is not None:
                 h, w = img.shape[:2]
-                # Chỉ chừa mép an toàn rất nhỏ; 4% trước đây làm ảnh bị hở
-                # khoảng trắng rõ ở phía trên đầu và dưới vai.
-                pad_x = int(bw * 0.02)
-                pad_y = int(bh * 0.01)
+                # Cắt bỏ phần viền giấy/khung scan nằm bên trong ảnh thẻ.
+                # Các ảnh scan mẫu có viền trắng dày hơn 1%; trim 5.5% dọc
+                # và 3% ngang để loại bỏ mép giấy nhưng vẫn giữ đầu-vai.
+                pad_x = int(bw * 0.03)
+                pad_y = int(bh * 0.055)
                 x1 = max(0, x + pad_x)
                 y1 = max(0, y + pad_y)
                 x2 = min(w, x + bw - pad_x)
@@ -647,8 +648,8 @@ if not df_students.empty:
             raw_filename, raw_pil = matched_entry
             cropped_pil = auto_straighten_and_crop(
                 raw_pil,
-                target_w_px=584,
-                target_h_px=892,
+                target_w_px=608,
+                target_h_px=920,
                 auto_trim_scan=auto_trim,
                 face_center=face_center
             )

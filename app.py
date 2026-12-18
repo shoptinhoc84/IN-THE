@@ -114,20 +114,28 @@ def auto_straighten_and_crop(
             elif skew < -45:
                 skew += 90
 
-            if 0.3 <= abs(skew) <= 25.0:
+            # Ảnh gần như ngay: giữ nguyên, chỉ crop viền.
+            # Chỉ deskew khi góc nghiêng đủ rõ để tránh xoay ảnh thẳng do nhiễu scan.
+            DESKEW_THRESHOLD_DEG = 0.8
+            if DESKEW_THRESHOLD_DEG < abs(skew) <= 25.0:
                 img = rotate_image_white_bg(img, skew)
                 found2 = detect_inner_photo_rect(img)
                 if found2 is not None:
                     _, (x, y, bw, bh) = found2
+                else:
+                    # Không dùng tọa độ khung cũ sau khi xoay nếu không nhận diện lại được.
+                    found = None
 
-            pad_x = int(bw * 0.04)
-            pad_y = int(bh * 0.04)
-            x1 = max(0, x + pad_x)
-            y1 = max(0, y + pad_y)
-            x2 = min(w, x + bw - pad_x)
-            y2 = min(h, y + bh - pad_y)
-            if (x2 - x1) > 60 and (y2 - y1) > 60:
-                img = img[y1:y2, x1:x2]
+            if found is not None:
+                h, w = img.shape[:2]
+                pad_x = int(bw * 0.04)
+                pad_y = int(bh * 0.04)
+                x1 = max(0, x + pad_x)
+                y1 = max(0, y + pad_y)
+                x2 = min(w, x + bw - pad_x)
+                y2 = min(h, y + bh - pad_y)
+                if (x2 - x1) > 60 and (y2 - y1) > 60:
+                    img = img[y1:y2, x1:x2]
 
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
@@ -474,7 +482,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
 # 5. GIAO DIỆN STREAMLIT
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Xoay thẳng & Crop lọt lòng chuẩn khung Nguyễn Trình")
+st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Crop ảnh ngay; chỉ xoay/nắn khi phát hiện ảnh nghiêng")
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
@@ -483,7 +491,7 @@ with st.sidebar:
         value="",
         placeholder="Ví dụ: CE-16 hoặc B01-K19"
     )
-    auto_trim = st.checkbox("Tự động cắt viền scan & xoay thẳng ảnh xéo", value=True)
+    auto_trim = st.checkbox("Tự động crop viền; chỉ xoay/nắn khi ảnh bị nghiêng", value=True)
     face_center = st.checkbox("Tự động nhận diện khuôn mặt để căn chuẩn", value=True)
     only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
 
@@ -595,7 +603,7 @@ if not df_students.empty:
 
     preview_items = [c for c in cards_data if c["image"] is not None][:6]
     if preview_items:
-        st.write("**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn khung thẻ:**")
+        st.write("**Xem trước ảnh sau khi crop; ảnh nghiêng mới được tự động nắn thẳng:**")
         cols = st.columns(len(preview_items))
         for col, item in zip(cols, preview_items):
             with col:

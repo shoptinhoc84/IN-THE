@@ -59,7 +59,7 @@ def clean_course_label(raw_val: str) -> str:
     return s
 
 # ==========================================
-# 2. TỰ ĐỘNG NHẬN DIỆN ĐỘ NGHIÊNG, CẮT VIỀN SCAN & CROP KHỚP KHUNG
+# 2. CẮT LỀ SCAN, NẮN GÓC 2 MẮT & ZOOM VỪA KHUNG
 # ==========================================
 def _load_haar_cascade(filename: str):
     data_obj = getattr(cv2, "data", None)
@@ -95,30 +95,53 @@ def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
 
-def trim_scan_border(img: np.ndarray, pad_ratio: float = 0.02) -> np.ndarray:
-    """Cắt bớt lề trắng/giấy scan thừa xung quanh ảnh thẻ để mặt & khung lấp đầy thẻ."""
+def trim_scan_border(img: np.ndarray, white_threshold: int = 232) -> np.ndarray:
+    """Cắt mạnh lề scan sáng/trắng và viền thừa xung quanh ảnh thẻ."""
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    # Tìm vùng có nội dung (khác nền trắng gần tuyệt đối)
-    mask = gray < 244
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    # Tìm khung chữ nhật lớn nhất có độ tương phản rõ (bỏ lề trắng scan)
+    edges = cv2.Canny(blur, 35, 120)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    best_box = None
+    best_score = 0.0
+    for c in contours:
+        x, y, bw, bh = cv2.boundingRect(c)
+        area_ratio = (bw * bh) / float(max(w * h, 1))
+        aspect = bw / float(max(bh, 1))
+        if 0.30 < area_ratio < 0.96 and 0.45 < aspect < 1.15:
+            score = area_ratio * (1.0 - abs(aspect - 0.68))
+            if score > best_score:
+                best_score = score
+                best_box = (x, y, bw, bh)
+
+    if best_box is not None:
+        x, y, bw, bh = best_box
+        pad_x = int(bw * 0.015)
+        pad_y = int(bh * 0.015)
+        x1 = max(0, x - pad_x)
+        y1 = max(0, y - pad_y)
+        x2 = min(w, x + bw + pad_x)
+        y2 = min(h, y + bh + pad_y)
+        if (x2 - x1) > w * 0.35 and (y2 - y1) > h * 0.35:
+            img = img[y1:y2, x1:x2]
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    # Cắt tiếp phần viền trắng sát mép nếu còn
+    mask = gray < white_threshold
     coords = cv2.findNonZero(mask.astype(np.uint8))
-    if coords is None:
-        return img
-    x, y, bw, bh = cv2.boundingRect(coords)
-    if bw < w * 0.35 or bh < h * 0.35:
-        return img
-    pad_x = int(bw * pad_ratio)
-    pad_y = int(bh * pad_ratio)
-    x1 = max(0, x - pad_x)
-    y1 = max(0, y - pad_y)
-    x2 = min(w, x + bw + pad_x)
-    y2 = min(h, y + bh + pad_y)
-    if (x2 - x1) < w * 0.45 or (y2 - y1) < h * 0.45:
-        return img
-    return img[y1:y2, x1:x2]
+    if coords is not None:
+        x, y, bw, bh = cv2.boundingRect(coords)
+        h2, w2 = img.shape[:2]
+        if bw > w2 * 0.35 and bh > h2 * 0.35:
+            img = img[y:y + bh, x:x + bw]
+    return img
 
 def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
-    """Chỉ trả về góc nghiêng khi bắt được 2 mắt rõ ràng và hợp lý; ngược lại trả None."""
     if face_cascade is None:
         return None
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -170,14 +193,12 @@ def crop_to_target_ratio(
     target_w_px: int,
     target_h_px: int,
     face_cascade,
-    face_center: bool,
-    fill_frame: bool = True
+    face_zoom_mode: str = "Khít mặt & vai"
 ) -> np.ndarray:
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
-    cropped = None
 
-    if face_center and face_cascade is not None:
+    if face_zoom_mode != "Giữ nguyên tỉ lệ" and face_cascade is not None:
         f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         faces = face_cascade.detectMultiScale(
             f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
@@ -185,37 +206,33 @@ def crop_to_target_ratio(
         if len(faces) > 0:
             fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
             face_cx = fx + fw / 2.0
-            face_cy = fy + fh * 0.45
-
-            ideal_h = int(fh * (2.15 if fill_frame else 2.38))
+            # Hệ số chiều cao khung so với chiều cao mặt
+            scale_h = 2.25 if face_zoom_mode == "Khít mặt & vai" else 1.85
+            ideal_h = int(fh * scale_h)
             ideal_w = int(ideal_h * target_ratio)
 
-            if ideal_w > cw or ideal_h > ch:
-                if cw / float(ch) > target_ratio:
-                    crop_h = ch
-                    crop_w = int(crop_h * target_ratio)
-                else:
-                    crop_w = cw
-                    crop_h = int(crop_w / target_ratio)
-            else:
-                crop_w = ideal_w
-                crop_h = ideal_h
+            # Cho phép crop rộng hơn khung nếu cần căn giữa khuôn mặt, bù nền trắng
+            crop_w = min(cw, max(ideal_w, int(fw * 1.65)))
+            crop_h = int(crop_w / target_ratio)
+            if crop_h > ch:
+                crop_h = ch
+                crop_w = int(crop_h * target_ratio)
 
             x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
-            y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
+            y1 = int(np.clip((fy + fh * 0.46) - crop_h * 0.38, 0, max(0, ch - crop_h)))
             cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
+            return cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
 
-    if cropped is None:
-        if cw / float(ch) > target_ratio:
-            crop_h = ch
-            crop_w = int(crop_h * target_ratio)
-            x1 = (cw - crop_w) // 2
-            cropped = img[:, x1:x1 + crop_w]
-        else:
-            crop_w = cw
-            crop_h = int(crop_w / target_ratio)
-            y1 = (ch - crop_h) // 2
-            cropped = img[y1:y1 + crop_h, :]
+    if cw / float(ch) > target_ratio:
+        crop_h = ch
+        crop_w = int(crop_h * target_ratio)
+        x1 = (cw - crop_w) // 2
+        cropped = img[:, x1:x1 + crop_w]
+    else:
+        crop_w = cw
+        crop_h = int(crop_w / target_ratio)
+        y1 = (ch - crop_h) // 2
+        cropped = img[y1:y1 + crop_h, :]
 
     return cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
 
@@ -224,10 +241,10 @@ def auto_straighten_and_crop(
     target_w_px=632,
     target_h_px=960,
     auto_trim_scan=True,
-    face_center=True,
     smart_straight_only=True,
     trim_border=True,
-    fill_frame=True
+    white_threshold=232,
+    face_zoom_mode="Khít mặt & vai"
 ):
     work_img = pil_img.convert("RGB")
     if max(work_img.size) > MAX_IMAGE_SIDE:
@@ -236,24 +253,22 @@ def auto_straighten_and_crop(
 
     img = cv2.cvtColor(np.array(work_img), cv2.COLOR_RGB2BGR)
     if trim_border:
-        img = trim_scan_border(img)
+        img = trim_scan_border(img, white_threshold=white_threshold)
 
-    face_cascade = get_cached_face_cascade() if (face_center or auto_trim_scan) else None
-
+    face_cascade = get_cached_face_cascade() if (auto_trim_scan or face_zoom_mode != "Giữ nguyên tỉ lệ") else None
     eye_angle = estimate_eye_tilt_angle(img, face_cascade) if auto_trim_scan else None
     tilt_angle = eye_angle if eye_angle is not None else 0.0
 
-    if not auto_trim_scan or (smart_straight_only and abs(tilt_angle) < 2.2):
-        resized = crop_to_target_ratio(
-            img, target_w_px, target_h_px, face_cascade, face_center=False, fill_frame=fill_frame
-        )
-        return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ nguyên (khớp khung)"
+    did_rotate = False
+    if auto_trim_scan and not (smart_straight_only and abs(tilt_angle) < 2.2) and abs(tilt_angle) >= 2.2:
+        img = rotate_image_white_bg(img, tilt_angle)
+        if trim_border:
+            img = trim_scan_border(img, white_threshold=white_threshold)
+        did_rotate = True
 
-    img = rotate_image_white_bg(img, tilt_angle)
-    resized = crop_to_target_ratio(
-        img, target_w_px, target_h_px, face_cascade, face_center=face_center, fill_frame=fill_frame
-    )
-    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), f"Đã nắn {tilt_angle:+.1f}°"
+    resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_zoom_mode=face_zoom_mode)
+    label = f"Đã nắn {tilt_angle:+.1f}° & zoom" if did_rotate else face_zoom_mode
+    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), label
 
 # ==========================================
 # 3. ĐỌC FILE EXCEL LINH HOẠT
@@ -308,10 +323,10 @@ def cached_crop_image(
     target_w_px: int,
     target_h_px: int,
     auto_trim_scan: bool,
-    face_center: bool,
     smart_straight_only: bool,
     trim_border: bool,
-    fill_frame: bool
+    white_threshold: int,
+    face_zoom_mode: str
 ):
     pil = Image.open(io.BytesIO(img_bytes))
     out_pil, mode_label = auto_straighten_and_crop(
@@ -319,10 +334,10 @@ def cached_crop_image(
         target_w_px=target_w_px,
         target_h_px=target_h_px,
         auto_trim_scan=auto_trim_scan,
-        face_center=face_center,
         smart_straight_only=smart_straight_only,
         trim_border=trim_border,
-        fill_frame=fill_frame,
+        white_threshold=white_threshold,
+        face_zoom_mode=face_zoom_mode,
     )
     buf = io.BytesIO()
     out_pil.save(buf, format="JPEG", quality=93)
@@ -448,12 +463,11 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
 
     img_cell_w = 3.20
     txt_cell_w = 6.80
-    card_w = img_cell_w + txt_cell_w  # 10.0 cm = 100 mm
+    card_w = img_cell_w + txt_cell_w
     gap_w = 0.40
     head_h = 1.05
     body_h = 4.85
 
-    # Khớp khít khung ảnh (chừa đúng ~0.04 cm để không đè viền đen)
     pic_w = 3.16
     pic_h = 4.80
 
@@ -615,7 +629,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
 col_title, col_reset = st.columns([4, 1])
 with col_title:
     st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-    st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Cắt viền scan & khớp khít khung thẻ")
+    st.caption("Tự động đọc danh sách Excel • Cắt lề scan • Zoom mặt/vai vừa khung thẻ")
 with col_reset:
     st.write("")
     st.button("🔄 Làm mới / Thêm danh sách khác", on_click=reset_all_uploads, use_container_width=True)
@@ -627,14 +641,15 @@ with st.sidebar:
         value="",
         placeholder="Ví dụ: CE-16 hoặc B01-K19"
     )
-    trim_border = st.checkbox("Tự cắt lề trắng scan thừa", value=True)
-    fill_frame = st.checkbox("Phóng khớp khít khung thẻ (fill)", value=True)
-    smart_straight_only = st.checkbox(
-        "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",
-        value=True
+    face_zoom_mode = st.selectbox(
+        "Chế độ canh khung ảnh",
+        ["Khít mặt & vai", "Zoom sát khuôn mặt", "Giữ nguyên tỉ lệ"],
+        index=0
     )
-    auto_trim = st.checkbox("Tự động nắn độ nghiêng theo 2 mắt (tắt = không xoay)", value=True)
-    face_center = st.checkbox("Tự động căn khuôn mặt khi nắn ảnh", value=True)
+    trim_border = st.checkbox("Tự cắt lề scan & viền trắng thừa", value=True)
+    white_threshold = st.slider("Ngưỡng cắt lề trắng scan", min_value=200, max_value=250, value=232, step=2)
+    smart_straight_only = st.checkbox("Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)", value=True)
+    auto_trim = st.checkbox("Tự động nắn độ nghiêng theo 2 mắt", value=True)
     only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
 
 col1, col2 = st.columns(2)
@@ -713,10 +728,10 @@ if not df_students.empty:
                 target_w_px=632,
                 target_h_px=960,
                 auto_trim_scan=auto_trim,
-                face_center=face_center,
                 smart_straight_only=smart_straight_only,
                 trim_border=trim_border,
-                fill_frame=fill_frame
+                white_threshold=white_threshold,
+                face_zoom_mode=face_zoom_mode
             )
             cards_data.append({
                 "name": st_name,
@@ -756,7 +771,7 @@ if not df_students.empty:
 
     preview_items = [c for c in cards_data if c.get("image_bytes")][:6]
     if preview_items:
-        st.write("**Xem trước ảnh sau khi kiểm tra độ ngay/lệch:**")
+        st.write("**Xem trước ảnh sau khi cắt lề & zoom:**")
         cols = st.columns(len(preview_items))
         for col, item in zip(cols, preview_items):
             with col:

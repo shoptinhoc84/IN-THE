@@ -22,6 +22,7 @@ st.set_page_config(
 )
 
 MAX_IMAGE_SIDE = 1800
+RANK_OPTIONS = ["B", "B1", "B2", "C", "C1", "D", "D1", "D2", "E", "FC", "FE"]
 
 if "student_uploader_key" not in st.session_state:
     st.session_state["student_uploader_key"] = 0
@@ -346,7 +347,6 @@ def parse_teacher_docx_template(docx_bytes: bytes) -> list:
             if "GIÁO VIÊN DẠY LÁI XE" not in joined.upper():
                 continue
 
-            # Bỏ qua các thẻ đánh dấu BỎ
             if re.search(r"\bBỎ\b", joined.upper()) and not row_imgs:
                 continue
 
@@ -494,27 +494,53 @@ def build_cards_docx(
     course_override: str = "",
     role_title: str = "HỌC VIÊN TẬP LÁI XE",
     rank_prefix: str = "TẬP LÁI XE HẠNG:",
-    default_course: str = "CE-16"
+    default_course: str = "CE-16",
+    layout_mode: str = "student"
 ) -> bytes:
     doc = docx.Document()
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)
     sec.page_height = Cm(29.7)
-    sec.top_margin = Cm(0.50)
-    sec.bottom_margin = Cm(0.50)
-    sec.left_margin = Cm(0.30)
-    sec.right_margin = Cm(0.30)
 
-    img_cell_w = 3.20
-    txt_cell_w = 6.80
+    # Kích thước theo app (86)_2.py cho tab giáo viên, giữ nguyên cho tab học viên
+    if layout_mode == "teacher":
+        sec.top_margin = Cm(0.75)
+        sec.bottom_margin = Cm(0.75)
+        sec.left_margin = Cm(0.80)
+        sec.right_margin = Cm(0.80)
+        img_cell_w = 3.04
+        txt_cell_w = 6.26
+        gap_w = 0.80
+        head_h = 1.15
+        body_h = 4.60
+        pic_w = 2.92
+        pic_h = 4.46
+        gap_row_h = 0.28
+        header_font_pt = 10.5
+        header_bold = True
+        role_font_pt = 13.5
+        txt_pad = dict(top=40, bottom=40, left=50, right=50)
+        img_pad = dict(top=25, bottom=25, left=25, right=25)
+    else:
+        sec.top_margin = Cm(0.50)
+        sec.bottom_margin = Cm(0.50)
+        sec.left_margin = Cm(0.30)
+        sec.right_margin = Cm(0.30)
+        img_cell_w = 3.20
+        txt_cell_w = 6.80
+        gap_w = 0.40
+        head_h = 1.05
+        body_h = 4.85
+        pic_w = 3.06
+        pic_h = 4.72
+        gap_row_h = 0.0
+        header_font_pt = 10.0
+        header_bold = False
+        role_font_pt = 13.0
+        txt_pad = dict(top=30, bottom=30, left=45, right=45)
+        img_pad = dict(top=20, bottom=20, left=20, right=20)
+
     card_w = img_cell_w + txt_cell_w
-    gap_w = 0.40
-    head_h = 1.05
-    body_h = 4.85
-
-    pic_w = 3.06
-    pic_h = 4.72
-
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
     b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
 
@@ -576,28 +602,28 @@ def build_cards_docx(
             p1 = c_head.paragraphs[0]
             p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p1.paragraph_format.space_before = Pt(0)
-            p1.paragraph_format.space_after = Pt(0)
-            p1.paragraph_format.line_spacing = 1.0
+            p1.paragraph_format.space_after = Pt(1 if layout_mode == "teacher" else 0)
+            p1.paragraph_format.line_spacing = 1.05 if layout_mode == "teacher" else 1.0
             set_paragraph_keep_with_next(p1, keep_next=True, keep_together=True)
             r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
             r1.font.name = "Times New Roman"
-            r1.font.size = Pt(10)
-            r1.bold = False
+            r1.font.size = Pt(header_font_pt)
+            r1.bold = header_bold
 
             p2 = c_head.add_paragraph()
             p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p2.paragraph_format.space_before = Pt(0)
             p2.paragraph_format.space_after = Pt(0)
-            p2.paragraph_format.line_spacing = 1.0
+            p2.paragraph_format.line_spacing = 1.05 if layout_mode == "teacher" else 1.0
             set_paragraph_keep_with_next(p2, keep_next=True, keep_together=True)
             r2 = p2.add_run("NGUYỄN TRÌNH")
             r2.font.name = "Times New Roman"
-            r2.font.size = Pt(10)
-            r2.bold = False
+            r2.font.size = Pt(header_font_pt)
+            r2.bold = header_bold
 
             set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
             set_cell_fill(c_img, "FFFFFF")
-            set_cell_margins(c_img, top=20, bottom=20, left=20, right=20)
+            set_cell_margins(c_img, **img_pad)
             c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
             p_img = c_img.paragraphs[0]
@@ -619,24 +645,24 @@ def build_cards_docx(
 
             set_cell_border(c_txt, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
             set_cell_fill(c_txt, "FFFFFF")
-            set_cell_margins(c_txt, top=30, bottom=30, left=45, right=45)
+            set_cell_margins(c_txt, **txt_pad)
             c_txt.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
             p_t1 = c_txt.paragraphs[0]
             p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t1.paragraph_format.space_before = Pt(0)
-            p_t1.paragraph_format.space_after = Pt(6)
+            p_t1.paragraph_format.space_after = Pt(8 if layout_mode == "teacher" else 6)
             set_paragraph_keep_with_next(p_t1, keep_next=True, keep_together=True)
             rt1 = p_t1.add_run(role_title)
             rt1.font.name = "Times New Roman"
-            rt1.font.size = Pt(13)
+            rt1.font.size = Pt(role_font_pt)
             rt1.bold = True
 
             name_font_pt = 15.0 if len(full_name) <= 17 else (13.0 if len(full_name) <= 22 else 11.5)
             p_t2 = c_txt.add_paragraph()
             p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t2.paragraph_format.space_before = Pt(0)
-            p_t2.paragraph_format.space_after = Pt(6)
+            p_t2.paragraph_format.space_after = Pt(8 if layout_mode == "teacher" else 6)
             set_paragraph_keep_with_next(p_t2, keep_next=True, keep_together=True)
             rt2 = p_t2.add_run(full_name)
             rt2.font.name = "Times New Roman"
@@ -656,12 +682,19 @@ def build_cards_docx(
             rt3.font.size = Pt(hang_font_pt)
             rt3.bold = True
 
-        p_spacer = doc.add_paragraph()
-        p_spacer.paragraph_format.space_before = Pt(0)
-        p_spacer.paragraph_format.space_after = Pt(3)
-        p_spacer.paragraph_format.line_spacing = 1.0
-        r_sp = p_spacer.add_run()
-        r_sp.font.size = Pt(2)
+        if layout_mode == "teacher" and gap_row_h > 0:
+            r_gap = table.add_row()
+            set_exact_row_height(r_gap, gap_row_h)
+            for col_i, w_val in enumerate([img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w]):
+                set_cell_width_dxa(r_gap.cells[col_i], w_val)
+                set_cell_border(r_gap.cells[col_i], top=b_none, bottom=b_none, left=b_none, right=b_none)
+        else:
+            p_spacer = doc.add_paragraph()
+            p_spacer.paragraph_format.space_before = Pt(0)
+            p_spacer.paragraph_format.space_after = Pt(3)
+            p_spacer.paragraph_format.line_spacing = 1.0
+            r_sp = p_spacer.add_run()
+            r_sp.font.size = Pt(2)
 
     out = io.BytesIO()
     doc.save(out)
@@ -837,7 +870,8 @@ with tab_hoc_vien:
                         course_override=student_course_override,
                         role_title="HỌC VIÊN TẬP LÁI XE",
                         rank_prefix="TẬP LÁI XE HẠNG:",
-                        default_course="CE-16"
+                        default_course="CE-16",
+                        layout_mode="student"
                     )
                     st.session_state["student_docx_name"] = out_name
 
@@ -852,30 +886,24 @@ with tab_hoc_vien:
                 )
 
 # ------------------------------------------
-# TAB 2: THẺ GIÁO VIÊN
+# TAB 2: THẺ GIÁO VIÊN (KÍCH THƯỚC THEO APP 86)
 # ------------------------------------------
 with tab_giao_vien:
     c_t1, c_t2 = st.columns([4, 1])
     with c_t1:
         st.subheader("In phù hiệu / thẻ giáo viên dạy lái xe")
+        st.caption("Khung & lề chuẩn theo app (86)_2.py • Chỉnh hạng dạy riêng cho từng giáo viên ngay trên bảng")
     with c_t2:
         st.button("🔄 Làm mới tab Giáo viên", on_click=reset_teacher_tab, use_container_width=True)
 
-    col_g_cfg1, col_g_cfg2, col_g_cfg3 = st.columns(3)
+    col_g_cfg1, col_g_cfg2 = st.columns(2)
     with col_g_cfg1:
-        teacher_course_override = st.text_input(
-            "Ghi đè Hạng dạy (Để trống = tự lấy từ nguồn)",
-            value="",
-            placeholder="Ví dụ: B2 hoặc C1",
-            key="teacher_course_override"
-        )
-    with col_g_cfg2:
         teacher_rank_prefix = st.text_input(
             "Dòng hạng trên thẻ",
             value="DẠY LÁI XE HẠNG:",
             key="teacher_rank_prefix"
         )
-    with col_g_cfg3:
+    with col_g_cfg2:
         teacher_only_matched = st.checkbox("Chỉ xuất giáo viên đã có ảnh", value=False, key="teacher_only_matched")
 
     source_mode = st.radio(
@@ -934,13 +962,23 @@ with tab_giao_vien:
         c_m1, c_m2 = st.columns([2, 1])
         with c_m1:
             default_rows = pd.DataFrame([
-                {"Họ và tên": "HUỲNH PHƯƠNG NHÂN", "Hạng_Khóa": "B2"},
-                {"Họ và tên": "NGÔ HẢI NAM", "Hạng_Khóa": "B2"},
+                {"Họ và tên": "MAI DUY NHÂN", "Hạng_Khóa": "C1"},
+                {"Họ và tên": "TRẦN ANH TÚ", "Hạng_Khóa": "D2"},
+                {"Họ và tên": "PHAN TẤN VĂN", "Hạng_Khóa": "D"},
+                {"Họ và tên": "NGUYỄN CHÁNH TRỰC", "Hạng_Khóa": "C1"},
             ])
             edited_teachers = st.data_editor(
                 default_rows,
                 num_rows="dynamic",
                 use_container_width=True,
+                column_config={
+                    "Họ và tên": st.column_config.TextColumn("Họ và tên"),
+                    "Hạng_Khóa": st.column_config.SelectboxColumn(
+                        "Hạng dạy",
+                        options=RANK_OPTIONS,
+                        required=True
+                    )
+                },
                 key=f"teacher_editor_{st.session_state['teacher_uploader_key']}"
             )
             if edited_teachers is not None and not edited_teachers.empty:
@@ -978,7 +1016,7 @@ with tab_giao_vien:
             if raw_bytes:
                 matched_g += 1
                 cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes, 584, 932, auto_trim, face_center, smart_straight_only
+                    raw_bytes, 584, 892, auto_trim, face_center, smart_straight_only
                 )
                 teacher_cards.append({
                     "name": g_name,
@@ -1009,7 +1047,7 @@ with tab_giao_vien:
                 matched_g += 1
                 raw_filename, raw_bytes = matched_entry
                 cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes, 584, 932, auto_trim, face_center, smart_straight_only
+                    raw_bytes, 584, 892, auto_trim, face_center, smart_straight_only
                 )
                 teacher_cards.append({
                     "name": g_name,
@@ -1036,38 +1074,61 @@ with tab_giao_vien:
         tg2.metric("Đã ghép ảnh", matched_g)
         tg3.metric("Thiếu ảnh", len(teacher_cards) - matched_g)
 
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "STT": idx + 1,
-                    "Họ và tên": c["name"],
-                    "Hạng dạy": clean_course_label(teacher_course_override, "B2") if teacher_course_override.strip() else clean_course_label(c["course"], "B2"),
-                    "Nguồn ảnh": c["file"],
-                    "Xử lý ảnh": c["mode"],
-                    "Trạng thái": c["status"]
-                }
-                for idx, c in enumerate(teacher_cards)
-            ]),
+        st.caption("💡 Bấm trực tiếp vào ô **Hạng dạy** của từng giáo viên để chọn đúng hạng trước khi xuất file Word:")
+
+        rank_df = pd.DataFrame([
+            {
+                "STT": idx + 1,
+                "Họ và tên": c["name"],
+                "Hạng dạy": clean_course_label(c["course"], "B2"),
+                "Nguồn ảnh": c["file"],
+                "Xử lý ảnh": c["mode"],
+                "Trạng thái": c["status"]
+            }
+            for idx, c in enumerate(teacher_cards)
+        ])
+
+        edited_rank_df = st.data_editor(
+            rank_df,
             use_container_width=True,
-            height=220
+            hide_index=True,
+            disabled=["STT", "Họ và tên", "Nguồn ảnh", "Xử lý ảnh", "Trạng thái"],
+            column_config={
+                "Hạng dạy": st.column_config.SelectboxColumn(
+                    "Hạng dạy",
+                    options=RANK_OPTIONS,
+                    required=True
+                )
+            },
+            key=f"teacher_rank_table_{st.session_state['teacher_uploader_key']}"
         )
+
+        for idx in range(len(teacher_cards)):
+            teacher_cards[idx]["course"] = clean_course_label(
+                edited_rank_df.iloc[idx]["Hạng dạy"], "B2"
+            )
 
         preview_g = [c for c in teacher_cards if c.get("image_bytes")][:6]
         if preview_g:
             cols = st.columns(len(preview_g))
             for col, item in zip(cols, preview_g):
                 with col:
-                    st.image(item["image_bytes"], caption=f"{item['name']} ({item['mode']})", use_container_width=True)
+                    st.image(
+                        item["image_bytes"],
+                        caption=f"{item['name']} • Hạng {item['course']}",
+                        use_container_width=True
+                    )
 
-        g_out_name = f"PHU_HIEU_GIAO_VIEN_{(teacher_course_override or 'TONG_HOP').replace(' ', '_')}.docx"
+        g_out_name = "PHU_HIEU_GIAO_VIEN_TONG_HOP.docx"
         if st.button("🛠️ TẠO FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_teacher_docx"):
             with st.spinner("Đang dựng file Word phù hiệu giáo viên..."):
                 st.session_state["teacher_docx_bytes"] = build_cards_docx(
                     teacher_cards,
-                    course_override=teacher_course_override,
+                    course_override="",
                     role_title="GIÁO VIÊN DẠY LÁI XE",
                     rank_prefix=teacher_rank_prefix.strip() or "DẠY LÁI XE HẠNG:",
-                    default_course="B2"
+                    default_course="B2",
+                    layout_mode="teacher"
                 )
                 st.session_state["teacher_docx_name"] = g_out_name
 

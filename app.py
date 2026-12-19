@@ -23,6 +23,15 @@ st.set_page_config(
 
 MAX_IMAGE_SIDE = 1800
 
+if "uploader_key" not in st.session_state:
+    st.session_state["uploader_key"] = 0
+
+def reset_all_uploads():
+    st.session_state["uploader_key"] += 1
+    st.session_state.pop("docx_bytes", None)
+    st.session_state.pop("docx_name", None)
+    st.rerun()
+
 # ==========================================
 # 1. XỬ LÝ CHUẨN HÓA TÊN & KHỚP ẢNH
 # ==========================================
@@ -50,7 +59,7 @@ def clean_course_label(raw_val: str) -> str:
     return s
 
 # ==========================================
-# 2. TỰ ĐỘNG NHẬN DIỆN ĐỘ NGHIÊNG THEO 2 MẮT (CHỐNG XOAY NHẦM)
+# 2. TỰ ĐỘNG NHẬN DIỆN ĐỘ NGHIÊNG, CẮT VIỀN SCAN & CROP KHỚP KHUNG
 # ==========================================
 def _load_haar_cascade(filename: str):
     data_obj = getattr(cv2, "data", None)
@@ -86,6 +95,28 @@ def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
 
+def trim_scan_border(img: np.ndarray, pad_ratio: float = 0.02) -> np.ndarray:
+    """Cắt bớt lề trắng/giấy scan thừa xung quanh ảnh thẻ để mặt & khung lấp đầy thẻ."""
+    h, w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    # Tìm vùng có nội dung (khác nền trắng gần tuyệt đối)
+    mask = gray < 244
+    coords = cv2.findNonZero(mask.astype(np.uint8))
+    if coords is None:
+        return img
+    x, y, bw, bh = cv2.boundingRect(coords)
+    if bw < w * 0.35 or bh < h * 0.35:
+        return img
+    pad_x = int(bw * pad_ratio)
+    pad_y = int(bh * pad_ratio)
+    x1 = max(0, x - pad_x)
+    y1 = max(0, y - pad_y)
+    x2 = min(w, x + bw + pad_x)
+    y2 = min(h, y + bh + pad_y)
+    if (x2 - x1) < w * 0.45 or (y2 - y1) < h * 0.45:
+        return img
+    return img[y1:y2, x1:x2]
+
 def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
     """Chỉ trả về góc nghiêng khi bắt được 2 mắt rõ ràng và hợp lý; ngược lại trả None."""
     if face_cascade is None:
@@ -103,7 +134,6 @@ def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
     if eye_cascade is None:
         return None
 
-    # Chỉ quét vùng mắt (trên mũi, dưới lông mày)
     y_start = fy + int(fh * 0.18)
     y_end = fy + int(fh * 0.55)
     upper_face = gray[y_start:y_end, fx:fx + fw]
@@ -116,7 +146,6 @@ def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
     if len(eyes) < 2:
         return None
 
-    # Lọc các mắt có kích thước tương đương nhau
     eyes = sorted(eyes, key=lambda e: e[2] * e[3], reverse=True)
     e1, e2 = eyes[0], eyes[1]
     area_ratio = min(e1[2] * e1[3], e2[2] * e2[3]) / float(max(e1[2] * e1[3], e2[2] * e2[3], 1))
@@ -132,12 +161,18 @@ def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
         return None
 
     angle_deg = float(np.degrees(np.arctan2(c2[1] - c1[1], dx)))
-    # Chặn góc nhiễu quá lớn (thường do nhận diện sai)
     if abs(angle_deg) > 18.0:
         return None
     return angle_deg
 
-def crop_to_target_ratio(img: np.ndarray, target_w_px: int, target_h_px: int, face_cascade, face_center: bool) -> np.ndarray:
+def crop_to_target_ratio(
+    img: np.ndarray,
+    target_w_px: int,
+    target_h_px: int,
+    face_cascade,
+    face_center: bool,
+    fill_frame: bool = True
+) -> np.ndarray:
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
     cropped = None
@@ -152,7 +187,7 @@ def crop_to_target_ratio(img: np.ndarray, target_w_px: int, target_h_px: int, fa
             face_cx = fx + fw / 2.0
             face_cy = fy + fh * 0.45
 
-            ideal_h = int(fh * 2.38)
+            ideal_h = int(fh * (2.15 if fill_frame else 2.38))
             ideal_w = int(ideal_h * target_ratio)
 
             if ideal_w > cw or ideal_h > ch:
@@ -186,11 +221,13 @@ def crop_to_target_ratio(img: np.ndarray, target_w_px: int, target_h_px: int, fa
 
 def auto_straighten_and_crop(
     pil_img: Image.Image,
-    target_w_px=584,
-    target_h_px=932,
+    target_w_px=632,
+    target_h_px=960,
     auto_trim_scan=True,
     face_center=True,
-    smart_straight_only=True
+    smart_straight_only=True,
+    trim_border=True,
+    fill_frame=True
 ):
     work_img = pil_img.convert("RGB")
     if max(work_img.size) > MAX_IMAGE_SIDE:
@@ -198,18 +235,24 @@ def auto_straighten_and_crop(
         work_img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
 
     img = cv2.cvtColor(np.array(work_img), cv2.COLOR_RGB2BGR)
+    if trim_border:
+        img = trim_scan_border(img)
+
     face_cascade = get_cached_face_cascade() if (face_center or auto_trim_scan) else None
 
     eye_angle = estimate_eye_tilt_angle(img, face_cascade) if auto_trim_scan else None
     tilt_angle = eye_angle if eye_angle is not None else 0.0
 
-    # Ngưỡng an toàn: tắt xoay hoặc dưới 2.2° coi như ảnh đã ngay, không xoay để tránh méo/xéo
     if not auto_trim_scan or (smart_straight_only and abs(tilt_angle) < 2.2):
-        resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=False)
-        return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ nguyên (đã ngay)"
+        resized = crop_to_target_ratio(
+            img, target_w_px, target_h_px, face_cascade, face_center=False, fill_frame=fill_frame
+        )
+        return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ nguyên (khớp khung)"
 
     img = rotate_image_white_bg(img, tilt_angle)
-    resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=face_center)
+    resized = crop_to_target_ratio(
+        img, target_w_px, target_h_px, face_cascade, face_center=face_center, fill_frame=fill_frame
+    )
     return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), f"Đã nắn {tilt_angle:+.1f}°"
 
 # ==========================================
@@ -266,7 +309,9 @@ def cached_crop_image(
     target_h_px: int,
     auto_trim_scan: bool,
     face_center: bool,
-    smart_straight_only: bool
+    smart_straight_only: bool,
+    trim_border: bool,
+    fill_frame: bool
 ):
     pil = Image.open(io.BytesIO(img_bytes))
     out_pil, mode_label = auto_straighten_and_crop(
@@ -276,13 +321,15 @@ def cached_crop_image(
         auto_trim_scan=auto_trim_scan,
         face_center=face_center,
         smart_straight_only=smart_straight_only,
+        trim_border=trim_border,
+        fill_frame=fill_frame,
     )
     buf = io.BytesIO()
-    out_pil.save(buf, format="JPEG", quality=92)
+    out_pil.save(buf, format="JPEG", quality=93)
     return buf.getvalue(), mode_label
 
 # ==========================================
-# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & KHÔNG ĐÈ VIỀN
+# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & ẢNH KHỚP KHUNG
 # ==========================================
 def cm_to_dxa(cm_val: float) -> int:
     return int(round(cm_val * 566.929))
@@ -404,10 +451,11 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
     card_w = img_cell_w + txt_cell_w  # 10.0 cm = 100 mm
     gap_w = 0.40
     head_h = 1.05
-    body_h = 4.85  # Đã tăng chiều cao tổng +4mm so với bản gốc
+    body_h = 4.85
 
-    pic_w = 3.06
-    pic_h = 4.72
+    # Khớp khít khung ảnh (chừa đúng ~0.04 cm để không đè viền đen)
+    pic_w = 3.16
+    pic_h = 4.80
 
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
     b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
@@ -491,7 +539,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
 
             set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
             set_cell_fill(c_img, "FFFFFF")
-            set_cell_margins(c_img, top=20, bottom=20, left=20, right=20)
+            set_cell_margins(c_img, top=0, bottom=0, left=0, right=0)
             c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
             p_img = c_img.paragraphs[0]
@@ -564,8 +612,13 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
 # ==========================================
 # 5. GIAO DIỆN STREAMLIT
 # ==========================================
-st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Chỉ nắn khi 2 mắt nghiêng rõ, ảnh ngay giữ nguyên")
+col_title, col_reset = st.columns([4, 1])
+with col_title:
+    st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
+    st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Cắt viền scan & khớp khít khung thẻ")
+with col_reset:
+    st.write("")
+    st.button("🔄 Làm mới / Thêm danh sách khác", on_click=reset_all_uploads, use_container_width=True)
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
@@ -574,6 +627,8 @@ with st.sidebar:
         value="",
         placeholder="Ví dụ: CE-16 hoặc B01-K19"
     )
+    trim_border = st.checkbox("Tự cắt lề trắng scan thừa", value=True)
+    fill_frame = st.checkbox("Phóng khớp khít khung thẻ (fill)", value=True)
     smart_straight_only = st.checkbox(
         "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",
         value=True
@@ -586,7 +641,11 @@ col1, col2 = st.columns(2)
 
 with col1:
     st.subheader("1️⃣ Tải danh sách Excel")
-    excel_file = st.file_uploader("Chọn file Excel (.xlsx, .xls)", type=["xlsx", "xls"])
+    excel_file = st.file_uploader(
+        "Chọn file Excel (.xlsx, .xls)",
+        type=["xlsx", "xls"],
+        key=f"excel_uploader_{st.session_state['uploader_key']}"
+    )
     selected_sheet = None
     df_students = pd.DataFrame()
 
@@ -607,7 +666,8 @@ with col2:
     uploaded_files = st.file_uploader(
         "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP nén thư mục ảnh",
         type=["jpg", "jpeg", "png", "webp", "zip"],
-        accept_multiple_files=True
+        accept_multiple_files=True,
+        key=f"img_uploader_{st.session_state['uploader_key']}"
     )
 
 image_dict_exact = {}
@@ -650,11 +710,13 @@ if not df_students.empty:
             raw_filename, raw_bytes = matched_entry
             cropped_bytes, mode_label = cached_crop_image(
                 raw_bytes,
-                target_w_px=584,
-                target_h_px=932,
+                target_w_px=632,
+                target_h_px=960,
                 auto_trim_scan=auto_trim,
                 face_center=face_center,
-                smart_straight_only=smart_straight_only
+                smart_straight_only=smart_straight_only,
+                trim_border=trim_border,
+                fill_frame=fill_frame
             )
             cards_data.append({
                 "name": st_name,

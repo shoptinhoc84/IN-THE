@@ -16,12 +16,32 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
 st.set_page_config(
-    page_title="Tạo Thẻ Học Viên Tự Động - Nguyễn Trình",
+    page_title="Tạo Thẻ Học Viên & Giáo Viên - Nguyễn Trình",
     page_icon="🪪",
     layout="wide"
 )
 
 MAX_IMAGE_SIDE = 1800
+
+if "student_uploader_key" not in st.session_state:
+    st.session_state["student_uploader_key"] = 0
+if "teacher_uploader_key" not in st.session_state:
+    st.session_state["teacher_uploader_key"] = 0
+
+
+def reset_student_tab():
+    st.session_state["student_uploader_key"] += 1
+    st.session_state.pop("student_docx_bytes", None)
+    st.session_state.pop("student_docx_name", None)
+    st.rerun()
+
+
+def reset_teacher_tab():
+    st.session_state["teacher_uploader_key"] += 1
+    st.session_state.pop("teacher_docx_bytes", None)
+    st.session_state.pop("teacher_docx_name", None)
+    st.rerun()
+
 
 # ==========================================
 # 1. XỬ LÝ CHUẨN HÓA TÊN & KHỚP ẢNH
@@ -35,19 +55,22 @@ def normalize_name(text: str) -> str:
     text = re.sub(r"\s+", " ", text)
     return text
 
+
 def remove_accents(text: str) -> str:
     text = text.replace("Đ", "D").replace("đ", "d")
     nfkd = unicodedata.normalize("NFKD", text)
     return "".join([c for c in nfkd if not unicodedata.combining(c)]).upper()
 
-def clean_course_label(raw_val: str) -> str:
+
+def clean_course_label(raw_val: str, default_val: str = "CE-16") -> str:
     s = re.sub(r"\s+", " ", str(raw_val or "")).strip()
     if not s or s.lower() == "nan":
-        return "CE-16"
+        return default_val
     s = re.sub(r"\.20\d{2}$", "", s)
     s = s.replace(".", "-").upper()
     s = re.sub(r"\s+(T2|T3|T4|T5|T6|T7|CN).*$", "", s, flags=re.IGNORECASE).strip()
     return s
+
 
 # ==========================================
 # 2. TỰ ĐỘNG NHẬN DIỆN ĐỘ NGHIÊNG THEO 2 MẮT (CHỐNG XOAY NHẦM)
@@ -67,24 +90,30 @@ def _load_haar_cascade(filename: str):
                 return cascade
     return None
 
+
 def load_face_cascade():
     return _load_haar_cascade("haarcascade_frontalface_default.xml")
 
+
 def load_eye_cascade():
     return _load_haar_cascade("haarcascade_eye.xml")
+
 
 @st.cache_resource(show_spinner=False)
 def get_cached_face_cascade():
     return load_face_cascade()
 
+
 @st.cache_resource(show_spinner=False)
 def get_cached_eye_cascade():
     return load_eye_cascade()
+
 
 def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     h, w = img.shape[:2]
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
+
 
 def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
     """Chỉ trả về góc nghiêng khi bắt được 2 mắt rõ ràng và hợp lý; ngược lại trả None."""
@@ -103,7 +132,6 @@ def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
     if eye_cascade is None:
         return None
 
-    # Chỉ quét vùng mắt (trên mũi, dưới lông mày)
     y_start = fy + int(fh * 0.18)
     y_end = fy + int(fh * 0.55)
     upper_face = gray[y_start:y_end, fx:fx + fw]
@@ -116,7 +144,6 @@ def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
     if len(eyes) < 2:
         return None
 
-    # Lọc các mắt có kích thước tương đương nhau
     eyes = sorted(eyes, key=lambda e: e[2] * e[3], reverse=True)
     e1, e2 = eyes[0], eyes[1]
     area_ratio = min(e1[2] * e1[3], e2[2] * e2[3]) / float(max(e1[2] * e1[3], e2[2] * e2[3], 1))
@@ -132,12 +159,18 @@ def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
         return None
 
     angle_deg = float(np.degrees(np.arctan2(c2[1] - c1[1], dx)))
-    # Chặn góc nhiễu quá lớn (thường do nhận diện sai)
     if abs(angle_deg) > 18.0:
         return None
     return angle_deg
 
-def crop_to_target_ratio(img: np.ndarray, target_w_px: int, target_h_px: int, face_cascade, face_center: bool) -> np.ndarray:
+
+def crop_to_target_ratio(
+    img: np.ndarray,
+    target_w_px: int,
+    target_h_px: int,
+    face_cascade,
+    face_center: bool
+) -> np.ndarray:
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
     cropped = None
@@ -184,6 +217,7 @@ def crop_to_target_ratio(img: np.ndarray, target_w_px: int, target_h_px: int, fa
 
     return cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
 
+
 def auto_straighten_and_crop(
     pil_img: Image.Image,
     target_w_px=584,
@@ -203,7 +237,6 @@ def auto_straighten_and_crop(
     eye_angle = estimate_eye_tilt_angle(img, face_cascade) if auto_trim_scan else None
     tilt_angle = eye_angle if eye_angle is not None else 0.0
 
-    # Ngưỡng an toàn: tắt xoay hoặc dưới 2.2° coi như ảnh đã ngay, không xoay để tránh méo/xéo
     if not auto_trim_scan or (smart_straight_only and abs(tilt_angle) < 2.2):
         resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=False)
         return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ nguyên (đã ngay)"
@@ -212,52 +245,6 @@ def auto_straighten_and_crop(
     resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=face_center)
     return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), f"Đã nắn {tilt_angle:+.1f}°"
 
-# ==========================================
-# 3. ĐỌC FILE EXCEL LINH HOẠT
-# ==========================================
-def load_student_excel(excel_bytes: bytes, sheet_name: str) -> pd.DataFrame:
-    df_raw = pd.read_excel(io.BytesIO(excel_bytes), sheet_name=sheet_name, header=None)
-    header_row = 0
-    for idx, row in df_raw.iterrows():
-        row_str = " ".join([str(v).lower() for v in row.values if pd.notna(v)])
-        if "họ tên" in row_str or "họ và tên" in row_str:
-            header_row = idx
-            break
-
-    df = pd.read_excel(io.BytesIO(excel_bytes), sheet_name=sheet_name, header=header_row)
-    df.columns = [str(c).strip() for c in df.columns]
-
-    name_col = None
-    for c in df.columns:
-        cl = c.lower()
-        if "họ tên" in cl or "họ và tên" in cl:
-            name_col = c
-            break
-    if not name_col:
-        return pd.DataFrame()
-
-    class_col = None
-    for key in ["hạng đào tạo", "khóa học", "hạng", "khóa"]:
-        for c in df.columns:
-            if key in c.lower():
-                class_col = c
-                break
-        if class_col:
-            break
-
-    result = pd.DataFrame()
-    result["Họ và tên"] = df[name_col].dropna().astype(str).str.strip()
-    result = result[result["Họ và tên"] != ""].copy()
-    result["Họ và tên"] = result["Họ và tên"].str.upper()
-
-    if class_col:
-        raw_class = df.loc[result.index, class_col].fillna("").astype(str).str.strip()
-        result["Hạng_Khóa"] = raw_class.apply(clean_course_label)
-    else:
-        result["Hạng_Khóa"] = "CE-16"
-
-    result.reset_index(drop=True, inplace=True)
-    return result
 
 @st.cache_data(show_spinner=False)
 def cached_crop_image(
@@ -281,11 +268,116 @@ def cached_crop_image(
     out_pil.save(buf, format="JPEG", quality=92)
     return buf.getvalue(), mode_label
 
+
 # ==========================================
-# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & KHÔNG ĐÈ VIỀN
+# 3. ĐỌC FILE EXCEL & DOCX MẪU PHÙ HIỆU GIÁO VIÊN
+# ==========================================
+def load_person_excel(excel_bytes: bytes, sheet_name: str, default_course: str = "CE-16") -> pd.DataFrame:
+    df_raw = pd.read_excel(io.BytesIO(excel_bytes), sheet_name=sheet_name, header=None)
+    header_row = 0
+    for idx, row in df_raw.iterrows():
+        row_str = " ".join([str(v).lower() for v in row.values if pd.notna(v)])
+        if "họ tên" in row_str or "họ và tên" in row_str:
+            header_row = idx
+            break
+
+    df = pd.read_excel(io.BytesIO(excel_bytes), sheet_name=sheet_name, header=header_row)
+    df.columns = [str(c).strip() for c in df.columns]
+
+    name_col = None
+    for c in df.columns:
+        cl = c.lower()
+        if "họ tên" in cl or "họ và tên" in cl:
+            name_col = c
+            break
+    if not name_col:
+        return pd.DataFrame()
+
+    class_col = None
+    for key in ["hạng đào tạo", "hạng dạy", "khóa học", "hạng", "khóa"]:
+        for c in df.columns:
+            if key in c.lower():
+                class_col = c
+                break
+        if class_col:
+            break
+
+    result = pd.DataFrame()
+    result["Họ và tên"] = df[name_col].dropna().astype(str).str.strip()
+    result = result[result["Họ và tên"] != ""].copy()
+    result["Họ và tên"] = result["Họ và tên"].str.upper()
+
+    if class_col:
+        raw_class = df.loc[result.index, class_col].fillna("").astype(str).str.strip()
+        result["Hạng_Khóa"] = raw_class.apply(lambda v: clean_course_label(v, default_course))
+    else:
+        result["Hạng_Khóa"] = default_course
+
+    result.reset_index(drop=True, inplace=True)
+    return result
+
+
+def parse_teacher_docx_template(docx_bytes: bytes) -> list:
+    """Trích danh sách (tên, hạng, ảnh) từ file .docx mẫu phù hiệu giáo viên."""
+    doc = docx.Document(io.BytesIO(docx_bytes))
+    rel_map = {
+        rel.rId: rel.target_part.blob
+        for rel in doc.part.rels.values()
+        if "image" in str(rel.reltype)
+    }
+
+    extracted = []
+    for table in doc.tables:
+        for row in table.rows:
+            row_texts = []
+            row_imgs = []
+            for cell in row.cells:
+                txt = " ".join(
+                    p.text.strip() for p in cell.paragraphs if p.text and p.text.strip()
+                )
+                if txt:
+                    row_texts.append(txt)
+                for blip in cell._tc.xpath(".//*[local-name()='blip']"):
+                    rid = blip.get(qn("r:embed"))
+                    if rid and rid in rel_map:
+                        row_imgs.append(rel_map[rid])
+
+            joined = " | ".join(row_texts)
+            if "GIÁO VIÊN DẠY LÁI XE" not in joined.upper():
+                continue
+
+            # Bỏ qua các thẻ đánh dấu BỎ
+            if re.search(r"\bBỎ\b", joined.upper()) and not row_imgs:
+                continue
+
+            name_val = ""
+            course_val = "B2"
+            for t in row_texts:
+                tu = t.strip().upper()
+                if "TRUNG TÂM" in tu or "NGUYỄN TRÌNH" in tu or "GIÁO VIÊN DẠY LÁI XE" in tu:
+                    continue
+                m_rank = re.search(r"(?:DẠY|HỌC)\s+LÁI\s+XE\s+HẠNG\s*[:\-]?\s*([A-Z0-9]+)", tu)
+                if m_rank:
+                    course_val = m_rank.group(1).strip()
+                elif not name_val and tu != "BỎ":
+                    name_val = re.sub(r"\s+", " ", tu)
+
+            if name_val:
+                extracted.append({
+                    "name": name_val,
+                    "course": course_val,
+                    "image_bytes": row_imgs[0] if row_imgs else None,
+                    "file": "(Từ file .docx mẫu)"
+                })
+    return extracted
+
+
+# ==========================================
+# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG
 # ==========================================
 def cm_to_dxa(cm_val: float) -> int:
     return int(round(cm_val * 566.929))
+
 
 def set_fixed_table_layout(table, col_widths_cm: list):
     tblPr = table._tbl.tblPr
@@ -320,6 +412,7 @@ def set_fixed_table_layout(table, col_widths_cm: list):
         gridCol.set(qn("w:w"), str(cm_to_dxa(w)))
         tblGrid.append(gridCol)
 
+
 def set_cell_width_dxa(cell, width_cm: float):
     tcPr = cell._tc.get_or_add_tcPr()
     for old in tcPr.findall(qn("w:tcW")):
@@ -328,6 +421,7 @@ def set_cell_width_dxa(cell, width_cm: float):
     tcW.set(qn("w:w"), str(cm_to_dxa(width_cm)))
     tcW.set(qn("w:type"), "dxa")
     tcPr.append(tcW)
+
 
 def set_cell_border(cell, **kwargs):
     tc = cell._tc
@@ -346,6 +440,7 @@ def set_cell_border(cell, **kwargs):
                 if key in edge_data:
                     element.set(qn(f"w:{key}"), str(edge_data[key]))
 
+
 def set_cell_fill(cell, hex_color: str = "FFFFFF"):
     tcPr = cell._tc.get_or_add_tcPr()
     for old in tcPr.findall(qn("w:shd")):
@@ -355,6 +450,7 @@ def set_cell_fill(cell, hex_color: str = "FFFFFF"):
     shd.set(qn("w:color"), "auto")
     shd.set(qn("w:fill"), hex_color)
     tcPr.append(shd)
+
 
 def set_cell_margins(cell, top=0, bottom=0, left=0, right=0):
     tc = cell._tc
@@ -369,9 +465,11 @@ def set_cell_margins(cell, top=0, bottom=0, left=0, right=0):
         tcMar.append(node)
     tcPr.append(tcMar)
 
+
 def prevent_row_split(row):
     trPr = row._tr.get_or_add_trPr()
     trPr.append(OxmlElement("w:cantSplit"))
+
 
 def set_exact_row_height(row, height_cm: float):
     trPr = row._tr.get_or_add_trPr()
@@ -382,6 +480,7 @@ def set_exact_row_height(row, height_cm: float):
     trHeight.set(qn("w:hRule"), "exact")
     trPr.append(trHeight)
 
+
 def set_paragraph_keep_with_next(paragraph, keep_next=True, keep_together=True):
     pPr = paragraph._p.get_or_add_pPr()
     if keep_next and pPr.find(qn("w:keepNext")) is None:
@@ -389,7 +488,14 @@ def set_paragraph_keep_with_next(paragraph, keep_next=True, keep_together=True):
     if keep_together and pPr.find(qn("w:keepLines")) is None:
         pPr.append(OxmlElement("w:keepLines"))
 
-def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
+
+def build_cards_docx(
+    cards_data: list,
+    course_override: str = "",
+    role_title: str = "HỌC VIÊN TẬP LÁI XE",
+    rank_prefix: str = "TẬP LÁI XE HẠNG:",
+    default_course: str = "CE-16"
+) -> bytes:
     doc = docx.Document()
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)
@@ -401,10 +507,10 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
 
     img_cell_w = 3.20
     txt_cell_w = 6.80
-    card_w = img_cell_w + txt_cell_w  # 10.0 cm = 100 mm
+    card_w = img_cell_w + txt_cell_w
     gap_w = 0.40
     head_h = 1.05
-    body_h = 4.85  # Đã tăng chiều cao tổng +4mm so với bản gốc
+    body_h = 4.85
 
     pic_w = 3.06
     pic_h = 4.72
@@ -457,9 +563,9 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
             student = cards_data[item_idx]
             full_name = student["name"]
             hang_text = (
-                clean_course_label(course_override)
+                clean_course_label(course_override, default_course)
                 if course_override.strip()
-                else clean_course_label(student["course"])
+                else clean_course_label(student["course"], default_course)
             )
 
             set_cell_border(c_head, top=b_solid, left=b_solid, right=b_solid, bottom=b_solid)
@@ -521,7 +627,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
             p_t1.paragraph_format.space_before = Pt(0)
             p_t1.paragraph_format.space_after = Pt(6)
             set_paragraph_keep_with_next(p_t1, keep_next=True, keep_together=True)
-            rt1 = p_t1.add_run("HỌC VIÊN TẬP LÁI XE")
+            rt1 = p_t1.add_run(role_title)
             rt1.font.name = "Times New Roman"
             rt1.font.size = Pt(13)
             rt1.bold = True
@@ -538,7 +644,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
             rt2.bold = True
             rt2.font.color.rgb = RGBColor(0, 0, 0)
 
-            hang_full = f"TẬP LÁI XE HẠNG: {hang_text}"
+            hang_full = f"{rank_prefix} {hang_text}"
             hang_font_pt = 12.5 if len(hang_full) <= 23 else 11.0
             p_t3 = c_txt.add_paragraph()
             p_t3.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -561,59 +667,13 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
     doc.save(out)
     return out.getvalue()
 
-# ==========================================
-# 5. GIAO DIỆN STREAMLIT
-# ==========================================
-st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Chỉ nắn khi 2 mắt nghiêng rõ, ảnh ngay giữ nguyên")
 
-with st.sidebar:
-    st.header("⚙️ Cấu hình xử lý")
-    course_override = st.text_input(
-        "Tên Hạng / Khóa in trên thẻ (Để trống = tự lấy từ Excel)",
-        value="",
-        placeholder="Ví dụ: CE-16 hoặc B01-K19"
-    )
-    smart_straight_only = st.checkbox(
-        "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",
-        value=True
-    )
-    auto_trim = st.checkbox("Tự động nắn độ nghiêng theo 2 mắt (tắt = không xoay)", value=True)
-    face_center = st.checkbox("Tự động căn khuôn mặt khi nắn ảnh", value=True)
-    only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
+def parse_uploaded_images(uploaded_files) -> tuple:
+    exact_map = {}
+    no_accent_map = {}
+    if not uploaded_files:
+        return exact_map, no_accent_map
 
-col1, col2 = st.columns(2)
-
-with col1:
-    st.subheader("1️⃣ Tải danh sách Excel")
-    excel_file = st.file_uploader("Chọn file Excel (.xlsx, .xls)", type=["xlsx", "xls"])
-    selected_sheet = None
-    df_students = pd.DataFrame()
-
-    if excel_file:
-        excel_bytes = excel_file.getvalue()
-        xls = pd.ExcelFile(io.BytesIO(excel_bytes))
-        default_idx = 0
-        for idx, s in enumerate(xls.sheet_names):
-            if s.lower() in ["danh_sach", "phan_cong_gv"]:
-                default_idx = idx
-                break
-        selected_sheet = st.selectbox("Chọn Sheet danh sách:", xls.sheet_names, index=default_idx)
-        df_students = load_student_excel(excel_bytes, selected_sheet)
-        st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
-
-with col2:
-    st.subheader("2️⃣ Tải thư mục ảnh học viên")
-    uploaded_files = st.file_uploader(
-        "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP nén thư mục ảnh",
-        type=["jpg", "jpeg", "png", "webp", "zip"],
-        accept_multiple_files=True
-    )
-
-image_dict_exact = {}
-image_dict_no_accent = {}
-
-if uploaded_files:
     for uf in uploaded_files:
         raw_bytes = uf.getvalue()
         if uf.name.lower().endswith(".zip"):
@@ -623,99 +683,400 @@ if uploaded_files:
                         base_name = os.path.basename(zname)
                         norm = normalize_name(base_name)
                         zbytes = z.read(zname)
-                        image_dict_exact[norm] = (base_name, zbytes)
-                        image_dict_no_accent[remove_accents(norm)] = (base_name, zbytes)
+                        exact_map[norm] = (base_name, zbytes)
+                        no_accent_map[remove_accents(norm)] = (base_name, zbytes)
         else:
             norm = normalize_name(uf.name)
-            image_dict_exact[norm] = (uf.name, raw_bytes)
-            image_dict_no_accent[remove_accents(norm)] = (uf.name, raw_bytes)
+            exact_map[norm] = (uf.name, raw_bytes)
+            no_accent_map[remove_accents(norm)] = (uf.name, raw_bytes)
+    return exact_map, no_accent_map
 
-    st.info(f"📸 Đã nạp **{len(image_dict_exact)}** ảnh học viên sẵn sàng ghép tự động.")
 
-if not df_students.empty:
-    st.divider()
-    st.subheader("3️⃣ Kiểm tra ghép ảnh & Xuất file Word in thẻ")
+# ==========================================
+# 5. GIAO DIỆN STREAMLIT (2 TAB RIÊNG)
+# ==========================================
+st.title("🪪 TẠO THẺ HỌC VIÊN & GIÁO VIÊN TỰ ĐỘNG")
+st.caption("Trung tâm GDNN và SHLX Nguyễn Trình • Tab riêng cho Học Viên và Giáo Viên")
 
-    cards_data = []
-    matched_count = 0
+with st.sidebar:
+    st.header("⚙️ Cấu hình xử lý ảnh")
+    smart_straight_only = st.checkbox(
+        "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",
+        value=True
+    )
+    auto_trim = st.checkbox("Tự động nắn độ nghiêng theo 2 mắt (tắt = không xoay)", value=True)
+    face_center = st.checkbox("Tự động căn khuôn mặt khi nắn ảnh", value=True)
 
-    for _, row in df_students.iterrows():
-        st_name = row["Họ và tên"]
-        st_course = row["Hạng_Khóa"]
-        norm_st = normalize_name(st_name)
+tab_hoc_vien, tab_giao_vien = st.tabs(["🎓 Thẻ Học Viên", "🪪 Thẻ Giáo Viên"])
 
-        matched_entry = image_dict_exact.get(norm_st) or image_dict_no_accent.get(remove_accents(norm_st))
-        if matched_entry:
-            matched_count += 1
-            raw_filename, raw_bytes = matched_entry
-            cropped_bytes, mode_label = cached_crop_image(
-                raw_bytes,
-                target_w_px=584,
-                target_h_px=932,
-                auto_trim_scan=auto_trim,
-                face_center=face_center,
-                smart_straight_only=smart_straight_only
-            )
-            cards_data.append({
-                "name": st_name,
-                "course": st_course,
-                "file": raw_filename,
-                "image_bytes": cropped_bytes,
-                "mode": mode_label,
-                "status": "✅ Đã ghép"
-            })
-        elif not only_matched:
-            cards_data.append({
-                "name": st_name,
-                "course": st_course,
-                "file": "—",
-                "image_bytes": None,
-                "mode": "—",
-                "status": "⚠️ Thiếu ảnh"
-            })
+# ------------------------------------------
+# TAB 1: THẺ HỌC VIÊN
+# ------------------------------------------
+with tab_hoc_vien:
+    c_h1, c_h2 = st.columns([4, 1])
+    with c_h1:
+        st.subheader("In thẻ học viên tập lái xe")
+    with c_h2:
+        st.button("🔄 Làm mới tab Học viên", on_click=reset_student_tab, use_container_width=True)
 
-    c_stat1, c_stat2, c_stat3 = st.columns(3)
-    c_stat1.metric("Tổng học viên trong Excel", len(df_students))
-    c_stat2.metric("Đã ghép khớp ảnh", matched_count)
-    c_stat3.metric("Chưa có ảnh", len(df_students) - matched_count)
+    col_s_cfg1, col_s_cfg2 = st.columns(2)
+    with col_s_cfg1:
+        student_course_override = st.text_input(
+            "Tên Hạng / Khóa in trên thẻ học viên (Để trống = tự lấy từ Excel)",
+            value="",
+            placeholder="Ví dụ: CE-16 hoặc B01-K19",
+            key="student_course_override"
+        )
+    with col_s_cfg2:
+        student_only_matched = st.checkbox("Chỉ xuất học viên đã có ảnh", value=False, key="student_only_matched")
 
-    summary_df = pd.DataFrame([
-        {
-            "STT": idx + 1,
-            "Họ và tên": c["name"],
-            "Hạng/Khóa": clean_course_label(course_override) if course_override.strip() else clean_course_label(c["course"]),
-            "File ảnh khớp": c["file"],
-            "Xử lý ảnh": c["mode"],
-            "Trạng thái": c["status"]
-        }
-        for idx, c in enumerate(cards_data)
-    ])
-    st.dataframe(summary_df, use_container_width=True, height=250)
+    col1, col2 = st.columns(2)
+    with col1:
+        st.markdown("**1️⃣ Tải danh sách Excel học viên**")
+        excel_file = st.file_uploader(
+            "Chọn file Excel (.xlsx, .xls)",
+            type=["xlsx", "xls"],
+            key=f"student_excel_{st.session_state['student_uploader_key']}"
+        )
+        selected_sheet = None
+        df_students = pd.DataFrame()
+        if excel_file:
+            excel_bytes = excel_file.getvalue()
+            xls = pd.ExcelFile(io.BytesIO(excel_bytes))
+            default_idx = 0
+            for idx, s in enumerate(xls.sheet_names):
+                if s.lower() in ["danh_sach", "phan_cong_gv"]:
+                    default_idx = idx
+                    break
+            selected_sheet = st.selectbox("Chọn Sheet danh sách:", xls.sheet_names, index=default_idx, key="student_sheet")
+            df_students = load_person_excel(excel_bytes, selected_sheet, default_course="CE-16")
+            st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
 
-    preview_items = [c for c in cards_data if c.get("image_bytes")][:6]
-    if preview_items:
-        st.write("**Xem trước ảnh sau khi kiểm tra độ ngay/lệch:**")
-        cols = st.columns(len(preview_items))
-        for col, item in zip(cols, preview_items):
-            with col:
-                st.image(
-                    item["image_bytes"],
-                    caption=f"{item['name']} ({item['mode']})",
-                    use_container_width=True
+    with col2:
+        st.markdown("**2️⃣ Tải thư mục ảnh học viên**")
+        student_uploads = st.file_uploader(
+            "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP",
+            type=["jpg", "jpeg", "png", "webp", "zip"],
+            accept_multiple_files=True,
+            key=f"student_imgs_{st.session_state['student_uploader_key']}"
+        )
+
+    s_exact, s_no_accent = parse_uploaded_images(student_uploads)
+    if student_uploads:
+        st.info(f"📸 Đã nạp **{len(s_exact)}** ảnh học viên.")
+
+    if not df_students.empty:
+        st.divider()
+        student_cards = []
+        matched_count = 0
+
+        for _, row in df_students.iterrows():
+            st_name = row["Họ và tên"]
+            st_course = row["Hạng_Khóa"]
+            norm_st = normalize_name(st_name)
+            matched_entry = s_exact.get(norm_st) or s_no_accent.get(remove_accents(norm_st))
+
+            if matched_entry:
+                matched_count += 1
+                raw_filename, raw_bytes = matched_entry
+                cropped_bytes, mode_label = cached_crop_image(
+                    raw_bytes, 584, 932, auto_trim, face_center, smart_straight_only
+                )
+                student_cards.append({
+                    "name": st_name,
+                    "course": st_course,
+                    "file": raw_filename,
+                    "image_bytes": cropped_bytes,
+                    "mode": mode_label,
+                    "status": "✅ Đã ghép"
+                })
+            elif not student_only_matched:
+                student_cards.append({
+                    "name": st_name,
+                    "course": st_course,
+                    "file": "—",
+                    "image_bytes": None,
+                    "mode": "—",
+                    "status": "⚠️ Thiếu ảnh"
+                })
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Tổng học viên", len(df_students))
+        m2.metric("Đã ghép ảnh", matched_count)
+        m3.metric("Thiếu ảnh", len(df_students) - matched_count)
+
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "STT": idx + 1,
+                    "Họ và tên": c["name"],
+                    "Hạng/Khóa": clean_course_label(student_course_override, "CE-16") if student_course_override.strip() else clean_course_label(c["course"], "CE-16"),
+                    "File ảnh": c["file"],
+                    "Xử lý ảnh": c["mode"],
+                    "Trạng thái": c["status"]
+                }
+                for idx, c in enumerate(student_cards)
+            ]),
+            use_container_width=True,
+            height=220
+        )
+
+        preview_s = [c for c in student_cards if c.get("image_bytes")][:6]
+        if preview_s:
+            cols = st.columns(len(preview_s))
+            for col, item in zip(cols, preview_s):
+                with col:
+                    st.image(item["image_bytes"], caption=f"{item['name']} ({item['mode']})", use_container_width=True)
+
+        if student_cards:
+            out_name = f"THE_HOC_VIEN_{(student_course_override or selected_sheet or 'DS').replace(' ', '_')}.docx"
+            if st.button("🛠️ TẠO FILE WORD THẺ HỌC VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_student_docx"):
+                with st.spinner("Đang dựng file Word học viên..."):
+                    st.session_state["student_docx_bytes"] = build_cards_docx(
+                        student_cards,
+                        course_override=student_course_override,
+                        role_title="HỌC VIÊN TẬP LÁI XE",
+                        rank_prefix="TẬP LÁI XE HẠNG:",
+                        default_course="CE-16"
+                    )
+                    st.session_state["student_docx_name"] = out_name
+
+            if st.session_state.get("student_docx_bytes"):
+                st.download_button(
+                    label="📥 TẢI FILE WORD THẺ HỌC VIÊN (.DOCX)",
+                    data=st.session_state["student_docx_bytes"],
+                    file_name=st.session_state.get("student_docx_name", out_name),
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                    key="dl_student_docx"
                 )
 
-    if cards_data:
-        out_name = f"THE_HOC_VIEN_{(course_override or selected_sheet).replace(' ', '_')}.docx"
-        if st.button("🛠️ TẠO FILE WORD (.DOCX)", type="primary", use_container_width=True):
-            with st.spinner("Đang dựng file Word..."):
-                st.session_state["docx_bytes"] = build_cards_docx(cards_data, course_override=course_override)
-                st.session_state["docx_name"] = out_name
+# ------------------------------------------
+# TAB 2: THẺ GIÁO VIÊN
+# ------------------------------------------
+with tab_giao_vien:
+    c_t1, c_t2 = st.columns([4, 1])
+    with c_t1:
+        st.subheader("In phù hiệu / thẻ giáo viên dạy lái xe")
+    with c_t2:
+        st.button("🔄 Làm mới tab Giáo viên", on_click=reset_teacher_tab, use_container_width=True)
 
-        if st.session_state.get("docx_bytes"):
+    col_g_cfg1, col_g_cfg2, col_g_cfg3 = st.columns(3)
+    with col_g_cfg1:
+        teacher_course_override = st.text_input(
+            "Ghi đè Hạng dạy (Để trống = tự lấy từ nguồn)",
+            value="",
+            placeholder="Ví dụ: B2 hoặc C1",
+            key="teacher_course_override"
+        )
+    with col_g_cfg2:
+        teacher_rank_prefix = st.text_input(
+            "Dòng hạng trên thẻ",
+            value="DẠY LÁI XE HẠNG:",
+            key="teacher_rank_prefix"
+        )
+    with col_g_cfg3:
+        teacher_only_matched = st.checkbox("Chỉ xuất giáo viên đã có ảnh", value=False, key="teacher_only_matched")
+
+    source_mode = st.radio(
+        "Nguồn danh sách giáo viên:",
+        ["File .docx mẫu phù hiệu giáo viên", "File Excel (.xlsx, .xls)", "Nhập / sửa tay nhanh"],
+        horizontal=True,
+        key="teacher_source_mode"
+    )
+
+    teacher_template_items = []
+    df_teachers = pd.DataFrame()
+    teacher_uploads = None
+
+    if source_mode == "File .docx mẫu phù hiệu giáo viên":
+        c_d1, c_d2 = st.columns(2)
+        with c_d1:
+            teacher_docx_file = st.file_uploader(
+                "Tải file .docx phù hiệu giáo viên",
+                type=["docx"],
+                key=f"teacher_docx_{st.session_state['teacher_uploader_key']}"
+            )
+        with c_d2:
+            teacher_uploads = st.file_uploader(
+                "Tùy chọn: tải thêm ảnh/ZIP để thay thế hoặc bổ sung ảnh khớp tên",
+                type=["jpg", "jpeg", "png", "webp", "zip"],
+                accept_multiple_files=True,
+                key=f"teacher_imgs_docx_{st.session_state['teacher_uploader_key']}"
+            )
+        if teacher_docx_file:
+            teacher_template_items = parse_teacher_docx_template(teacher_docx_file.getvalue())
+            st.success(f"Đã trích **{len(teacher_template_items)}** giáo viên từ file `.docx` mẫu.")
+
+    elif source_mode == "File Excel (.xlsx, .xls)":
+        c_e1, c_e2 = st.columns(2)
+        with c_e1:
+            teacher_excel = st.file_uploader(
+                "Chọn file Excel danh sách giáo viên",
+                type=["xlsx", "xls"],
+                key=f"teacher_excel_{st.session_state['teacher_uploader_key']}"
+            )
+            if teacher_excel:
+                t_bytes = teacher_excel.getvalue()
+                t_xls = pd.ExcelFile(io.BytesIO(t_bytes))
+                t_sheet = st.selectbox("Chọn Sheet giáo viên:", t_xls.sheet_names, key="teacher_sheet")
+                df_teachers = load_person_excel(t_bytes, t_sheet, default_course="B2")
+                st.success(f"Đã đọc **{len(df_teachers)}** giáo viên từ sheet `{t_sheet}`.")
+        with c_e2:
+            teacher_uploads = st.file_uploader(
+                "Tải ảnh giáo viên (JPG, PNG, WEBP hoặc ZIP)",
+                type=["jpg", "jpeg", "png", "webp", "zip"],
+                accept_multiple_files=True,
+                key=f"teacher_imgs_excel_{st.session_state['teacher_uploader_key']}"
+            )
+
+    else:
+        c_m1, c_m2 = st.columns([2, 1])
+        with c_m1:
+            default_rows = pd.DataFrame([
+                {"Họ và tên": "HUỲNH PHƯƠNG NHÂN", "Hạng_Khóa": "B2"},
+                {"Họ và tên": "NGÔ HẢI NAM", "Hạng_Khóa": "B2"},
+            ])
+            edited_teachers = st.data_editor(
+                default_rows,
+                num_rows="dynamic",
+                use_container_width=True,
+                key=f"teacher_editor_{st.session_state['teacher_uploader_key']}"
+            )
+            if edited_teachers is not None and not edited_teachers.empty:
+                df_teachers = edited_teachers.copy()
+                df_teachers["Họ và tên"] = df_teachers["Họ và tên"].fillna("").astype(str).str.strip().str.upper()
+                df_teachers = df_teachers[df_teachers["Họ và tên"] != ""].reset_index(drop=True)
+                df_teachers["Hạng_Khóa"] = df_teachers["Hạng_Khóa"].fillna("B2").astype(str).apply(
+                    lambda v: clean_course_label(v, "B2")
+                )
+        with c_m2:
+            teacher_uploads = st.file_uploader(
+                "Tải ảnh giáo viên (JPG, PNG, WEBP hoặc ZIP)",
+                type=["jpg", "jpeg", "png", "webp", "zip"],
+                accept_multiple_files=True,
+                key=f"teacher_imgs_manual_{st.session_state['teacher_uploader_key']}"
+            )
+
+    g_exact, g_no_accent = parse_uploaded_images(teacher_uploads)
+    if teacher_uploads:
+        st.info(f"📸 Đã nạp **{len(g_exact)}** ảnh giáo viên bổ sung.")
+
+    teacher_cards = []
+    matched_g = 0
+
+    if teacher_template_items:
+        for item in teacher_template_items:
+            g_name = item["name"]
+            g_course = item["course"]
+            norm_g = normalize_name(g_name)
+            override_img = g_exact.get(norm_g) or g_no_accent.get(remove_accents(norm_g))
+
+            raw_bytes = override_img[1] if override_img else item.get("image_bytes")
+            raw_file = override_img[0] if override_img else item.get("file", "—")
+
+            if raw_bytes:
+                matched_g += 1
+                cropped_bytes, mode_label = cached_crop_image(
+                    raw_bytes, 584, 932, auto_trim, face_center, smart_straight_only
+                )
+                teacher_cards.append({
+                    "name": g_name,
+                    "course": g_course,
+                    "file": raw_file,
+                    "image_bytes": cropped_bytes,
+                    "mode": mode_label,
+                    "status": "✅ Đã ghép"
+                })
+            elif not teacher_only_matched:
+                teacher_cards.append({
+                    "name": g_name,
+                    "course": g_course,
+                    "file": "—",
+                    "image_bytes": None,
+                    "mode": "—",
+                    "status": "⚠️ Thiếu ảnh"
+                })
+
+    elif not df_teachers.empty:
+        for _, row in df_teachers.iterrows():
+            g_name = row["Họ và tên"]
+            g_course = row["Hạng_Khóa"]
+            norm_g = normalize_name(g_name)
+            matched_entry = g_exact.get(norm_g) or g_no_accent.get(remove_accents(norm_g))
+
+            if matched_entry:
+                matched_g += 1
+                raw_filename, raw_bytes = matched_entry
+                cropped_bytes, mode_label = cached_crop_image(
+                    raw_bytes, 584, 932, auto_trim, face_center, smart_straight_only
+                )
+                teacher_cards.append({
+                    "name": g_name,
+                    "course": g_course,
+                    "file": raw_filename,
+                    "image_bytes": cropped_bytes,
+                    "mode": mode_label,
+                    "status": "✅ Đã ghép"
+                })
+            elif not teacher_only_matched:
+                teacher_cards.append({
+                    "name": g_name,
+                    "course": g_course,
+                    "file": "—",
+                    "image_bytes": None,
+                    "mode": "—",
+                    "status": "⚠️ Thiếu ảnh"
+                })
+
+    if teacher_cards:
+        st.divider()
+        tg1, tg2, tg3 = st.columns(3)
+        tg1.metric("Tổng giáo viên", len(teacher_cards))
+        tg2.metric("Đã ghép ảnh", matched_g)
+        tg3.metric("Thiếu ảnh", len(teacher_cards) - matched_g)
+
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "STT": idx + 1,
+                    "Họ và tên": c["name"],
+                    "Hạng dạy": clean_course_label(teacher_course_override, "B2") if teacher_course_override.strip() else clean_course_label(c["course"], "B2"),
+                    "Nguồn ảnh": c["file"],
+                    "Xử lý ảnh": c["mode"],
+                    "Trạng thái": c["status"]
+                }
+                for idx, c in enumerate(teacher_cards)
+            ]),
+            use_container_width=True,
+            height=220
+        )
+
+        preview_g = [c for c in teacher_cards if c.get("image_bytes")][:6]
+        if preview_g:
+            cols = st.columns(len(preview_g))
+            for col, item in zip(cols, preview_g):
+                with col:
+                    st.image(item["image_bytes"], caption=f"{item['name']} ({item['mode']})", use_container_width=True)
+
+        g_out_name = f"PHU_HIEU_GIAO_VIEN_{(teacher_course_override or 'TONG_HOP').replace(' ', '_')}.docx"
+        if st.button("🛠️ TẠO FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_teacher_docx"):
+            with st.spinner("Đang dựng file Word phù hiệu giáo viên..."):
+                st.session_state["teacher_docx_bytes"] = build_cards_docx(
+                    teacher_cards,
+                    course_override=teacher_course_override,
+                    role_title="GIÁO VIÊN DẠY LÁI XE",
+                    rank_prefix=teacher_rank_prefix.strip() or "DẠY LÁI XE HẠNG:",
+                    default_course="B2"
+                )
+                st.session_state["teacher_docx_name"] = g_out_name
+
+        if st.session_state.get("teacher_docx_bytes"):
             st.download_button(
-                label="📥 TẢI FILE WORD (.DOCX) ĐỂ IN THẺ NGAY",
-                data=st.session_state["docx_bytes"],
-                file_name=st.session_state.get("docx_name", out_name),
+                label="📥 TẢI FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)",
+                data=st.session_state["teacher_docx_bytes"],
+                file_name=st.session_state.get("teacher_docx_name", g_out_name),
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True
+                use_container_width=True,
+                key="dl_teacher_docx"
             )

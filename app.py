@@ -1,17 +1,22 @@
-@st.cache_resource
-def get_cached_face_cascade():
-    return load_face_cascade()
+import io
+import os
+import re
+import unicodedata
+import zipfile
+import cv2
+import numpy as np
+import pandas as pd
+import streamlit as st
+from PIL import Image
+import docx
+from docx.shared import Cm, Pt, RGBColor
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
-@st.cache_data(show_spinner=False)
-def cached_crop_image(img_bytes: bytes, target_w_px: int, target_h_px: int, auto_trim_scan: bool, face_center: bool) -> bytes:
-    pil = Image.open(io.BytesIO(img_bytes))
-    out_pil = auto_straighten_and_crop(
-        pil,
-        target_w_px=target_w_px,
-        target_h_px=target_h_px,
-        auto_trim_scan=auto_trim_scan,
-        face_center=face_center,
-    )
-    buf = io.BytesIO()
-    out_pil.save(buf, format="JPEG", quality=92)
-    return buf.getvalue()
+st.set_page_config(
+    page_title="Tạo Thẻ Học Viên Tự Động - Nguyễn Trình",
+    page_icon="🪪",
+    layout="wide"
+)

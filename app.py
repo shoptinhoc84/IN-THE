@@ -50,7 +50,7 @@ def clean_course_label(raw_val: str) -> str:
     return s
 
 # ==========================================
-# 2. TỰ ĐỘNG NHẬN DIỆN ĐỘ NGHIÊNG, XOAY THẲNG & CROP
+# 2. TỰ ĐỘNG NHẬN DIỆN ĐỘ NGHIÊNG THEO 2 MẮT (CHỐNG XOAY NHẦM)
 # ==========================================
 def _load_haar_cascade(filename: str):
     data_obj = getattr(cv2, "data", None)
@@ -86,50 +86,14 @@ def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
 
-def detect_inner_photo_rect(img: np.ndarray):
-    h, w = img.shape[:2]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-
-    edges = cv2.Canny(blur, 30, 100)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
-
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best_rect = None
-    best_area = 0
-    for c in contours:
-        x, y, bw, bh = cv2.boundingRect(c)
-        area = bw * bh
-        ratio = area / float(w * h)
-        aspect = bw / float(max(bh, 1))
-        if 0.25 < ratio < 0.92 and 0.50 < aspect < 0.95 and area > best_area:
-            best_area = area
-            best_rect = (c, (x, y, bw, bh))
-    return best_rect
-
-def estimate_skew_angle(img: np.ndarray):
-    found = detect_inner_photo_rect(img)
-    if found is None:
-        return 0.0, None
-    c, (x, y, bw, bh) = found
-    rect = cv2.minAreaRect(c)
-    (_, _), (rw, rh), angle = rect
-    skew = angle if rw < rh else angle + 90
-    if skew > 45:
-        skew -= 90
-    elif skew < -45:
-        skew += 90
-    return float(skew), (x, y, bw, bh)
-
 def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
-    """Trả về góc xoay (độ) để đưa 2 mắt về nằm ngang. None nếu không đủ tin cậy."""
+    """Chỉ trả về góc nghiêng khi bắt được 2 mắt rõ ràng và hợp lý; ngược lại trả None."""
     if face_cascade is None:
         return None
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape[:2]
     faces = face_cascade.detectMultiScale(
-        gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(w * 0.16), int(h * 0.16))
+        gray, scaleFactor=1.1, minNeighbors=6, minSize=(int(w * 0.18), int(h * 0.18))
     )
     if len(faces) == 0:
         return None
@@ -139,25 +103,37 @@ def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
     if eye_cascade is None:
         return None
 
-    upper_face = gray[fy:fy + int(fh * 0.62), fx:fx + fw]
+    # Chỉ quét vùng mắt (trên mũi, dưới lông mày)
+    y_start = fy + int(fh * 0.18)
+    y_end = fy + int(fh * 0.55)
+    upper_face = gray[y_start:y_end, fx:fx + fw]
+    if upper_face.size == 0:
+        return None
+
     eyes = eye_cascade.detectMultiScale(
-        upper_face, scaleFactor=1.1, minNeighbors=4, minSize=(int(fw * 0.12), int(fh * 0.08))
+        upper_face, scaleFactor=1.1, minNeighbors=5, minSize=(int(fw * 0.12), int(fh * 0.07))
     )
     if len(eyes) < 2:
         return None
 
-    eyes = sorted(eyes, key=lambda e: e[2] * e[3], reverse=True)[:2]
-    eyes = sorted(eyes, key=lambda e: e[0])
-    (x1, y1, w1, h1), (x2, y2, w2, h2) = eyes
-    c1 = (fx + x1 + w1 / 2.0, fy + y1 + h1 / 2.0)
-    c2 = (fx + x2 + w2 / 2.0, fy + y2 + h2 / 2.0)
+    # Lọc các mắt có kích thước tương đương nhau
+    eyes = sorted(eyes, key=lambda e: e[2] * e[3], reverse=True)
+    e1, e2 = eyes[0], eyes[1]
+    area_ratio = min(e1[2] * e1[3], e2[2] * e2[3]) / float(max(e1[2] * e1[3], e2[2] * e2[3], 1))
+    if area_ratio < 0.35:
+        return None
+
+    left_eye, right_eye = (e1, e2) if e1[0] < e2[0] else (e2, e1)
+    c1 = (fx + left_eye[0] + left_eye[2] / 2.0, y_start + left_eye[1] + left_eye[3] / 2.0)
+    c2 = (fx + right_eye[0] + right_eye[2] / 2.0, y_start + right_eye[1] + right_eye[3] / 2.0)
 
     dx = c2[0] - c1[0]
-    if dx < fw * 0.18:
+    if dx < fw * 0.22:
         return None
 
     angle_deg = float(np.degrees(np.arctan2(c2[1] - c1[1], dx)))
-    if abs(angle_deg) > 35.0:
+    # Chặn góc nhiễu quá lớn (thường do nhận diện sai)
+    if abs(angle_deg) > 18.0:
         return None
     return angle_deg
 
@@ -216,32 +192,25 @@ def auto_straighten_and_crop(
     face_center=True,
     smart_straight_only=True
 ):
-    """Trả về (ảnh_đã_xử_lý, trạng_thái_xoay_nắn)."""
     work_img = pil_img.convert("RGB")
     if max(work_img.size) > MAX_IMAGE_SIDE:
         work_img = work_img.copy()
         work_img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
 
     img = cv2.cvtColor(np.array(work_img), cv2.COLOR_RGB2BGR)
-    face_cascade = get_cached_face_cascade() if (face_center or smart_straight_only or auto_trim_scan) else None
+    face_cascade = get_cached_face_cascade() if (face_center or auto_trim_scan) else None
 
-    eye_angle = estimate_eye_tilt_angle(img, face_cascade)
-    skew_contour, _ = estimate_skew_angle(img)
+    eye_angle = estimate_eye_tilt_angle(img, face_cascade) if auto_trim_scan else None
+    tilt_angle = eye_angle if eye_angle is not None else 0.0
 
-    tilt_angle = eye_angle if eye_angle is not None else (skew_contour if abs(skew_contour) >= 1.5 else 0.0)
-
-    if smart_straight_only and abs(tilt_angle) < 1.8:
-        resized = crop_to_target_ratio(img, target_w_px, target_h_px, None, face_center=False)
+    # Ngưỡng an toàn: tắt xoay hoặc dưới 2.2° coi như ảnh đã ngay, không xoay để tránh méo/xéo
+    if not auto_trim_scan or (smart_straight_only and abs(tilt_angle) < 2.2):
+        resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=False)
         return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ nguyên (đã ngay)"
 
-    did_fix = False
-    if auto_trim_scan and abs(tilt_angle) >= 1.2:
-        img = rotate_image_white_bg(img, tilt_angle)
-        did_fix = True
-
+    img = rotate_image_white_bg(img, tilt_angle)
     resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=face_center)
-    mode_label = f"Đã nắn {tilt_angle:+.1f}°" if did_fix else "Đã căn lại khung"
-    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), mode_label
+    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), f"Đã nắn {tilt_angle:+.1f}°"
 
 # ==========================================
 # 3. ĐỌC FILE EXCEL LINH HOẠT
@@ -435,7 +404,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
     card_w = img_cell_w + txt_cell_w  # 10.0 cm = 100 mm
     gap_w = 0.40
     head_h = 1.05
-    body_h = 4.85  # Tăng thêm 2 mm (+0.2 cm) so với 4.65 cm
+    body_h = 4.85  # Đã tăng chiều cao tổng +4mm so với bản gốc
 
     pic_w = 3.06
     pic_h = 4.72
@@ -596,7 +565,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
 # 5. GIAO DIỆN STREAMLIT
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Nhận diện ảnh ngay giữ nguyên, ảnh lệch mới xoay & nắn")
+st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Chỉ nắn khi 2 mắt nghiêng rõ, ảnh ngay giữ nguyên")
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
@@ -606,11 +575,11 @@ with st.sidebar:
         placeholder="Ví dụ: CE-16 hoặc B01-K19"
     )
     smart_straight_only = st.checkbox(
-        "Ảnh đã ngay giữ nguyên (không xoay/nắn), lệch mới xử lý",
+        "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",
         value=True
     )
-    auto_trim = st.checkbox("Tự động nắn độ nghiêng ảnh xéo", value=True)
-    face_center = st.checkbox("Tự động nhận diện khuôn mặt để căn chuẩn", value=True)
+    auto_trim = st.checkbox("Tự động nắn độ nghiêng theo 2 mắt (tắt = không xoay)", value=True)
+    face_center = st.checkbox("Tự động căn khuôn mặt khi nắn ảnh", value=True)
     only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
 
 col1, col2 = st.columns(2)

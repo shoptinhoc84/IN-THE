@@ -50,7 +50,7 @@ def clean_course_label(raw_val: str) -> str:
     return s
 
 # ==========================================
-# 2. TỰ ĐỘNG XOAY THẲNG & CROP CHUẨN KHUNG ẢNH THẺ
+# 2. TỰ ĐỘNG NHẬN DIỆN ĐỘ NGHIÊNG, XOAY THẲNG & CROP
 # ==========================================
 def load_face_cascade():
     data_obj = getattr(cv2, "data", None)
@@ -98,81 +98,79 @@ def detect_inner_photo_rect(img: np.ndarray):
             best_rect = (c, (x, y, bw, bh))
     return best_rect
 
-def auto_straighten_and_crop(
-    pil_img: Image.Image,
-    target_w_px=584,
-    target_h_px=892,
-    auto_trim_scan=True,
-    face_center=True
-) -> Image.Image:
-    work_img = pil_img.convert("RGB")
-    if max(work_img.size) > MAX_IMAGE_SIDE:
-        work_img = work_img.copy()
-        work_img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
+def estimate_skew_angle(img: np.ndarray):
+    found = detect_inner_photo_rect(img)
+    if found is None:
+        return 0.0, None
+    c, (x, y, bw, bh) = found
+    rect = cv2.minAreaRect(c)
+    (_, _), (rw, rh), angle = rect
+    skew = angle if rw < rh else angle + 90
+    if skew > 45:
+        skew -= 90
+    elif skew < -45:
+        skew += 90
+    return float(skew), (x, y, bw, bh)
 
-    img = cv2.cvtColor(np.array(work_img), cv2.COLOR_RGB2BGR)
+def is_photo_already_straight(img: np.ndarray, face_cascade, skew_threshold=1.2) -> bool:
+    """Trả về True nếu ảnh đã ngay (không cần xoay/nắn), False nếu nghiêng/lệch."""
+    skew, rect_box = estimate_skew_angle(img)
+    if abs(skew) >= skew_threshold:
+        return False
+
     h, w = img.shape[:2]
+    if rect_box is not None:
+        x, y, bw, bh = rect_box
+        # Nếu khung ảnh lệch hẳn khỏi khung giấy hoặc viền mép không đều
+        border_diff = max(abs(x - (w - (x + bw))), abs(y - (h - (y + bh))))
+        if border_diff > min(w, h) * 0.14:
+            return False
 
-    if auto_trim_scan:
-        found = detect_inner_photo_rect(img)
-        if found is not None:
-            c, (x, y, bw, bh) = found
-            rect = cv2.minAreaRect(c)
-            (_, _), (rw, rh), angle = rect
-            skew = angle if rw < rh else angle + 90
-            if skew > 45:
-                skew -= 90
-            elif skew < -45:
-                skew += 90
+    if face_cascade is not None:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(w * 0.14), int(h * 0.14))
+        )
+        if len(faces) > 0:
+            fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+            face_cx = fx + fw / 2.0
+            if abs(face_cx - w / 2.0) > w * 0.18:
+                return False
 
-            if 0.3 <= abs(skew) <= 25.0:
-                img = rotate_image_white_bg(img, skew)
-                found2 = detect_inner_photo_rect(img)
-                if found2 is not None:
-                    _, (x, y, bw, bh) = found2
+    return True
 
-            pad_x = int(bw * 0.04)
-            pad_y = int(bh * 0.04)
-            x1 = max(0, x + pad_x)
-            y1 = max(0, y + pad_y)
-            x2 = min(w, x + bw - pad_x)
-            y2 = min(h, y + bh - pad_y)
-            if (x2 - x1) > 60 and (y2 - y1) > 60:
-                img = img[y1:y2, x1:x2]
-
+def crop_to_target_ratio(img: np.ndarray, target_w_px: int, target_h_px: int, face_cascade, face_center: bool) -> np.ndarray:
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
     cropped = None
 
-    if face_center:
-        face_cascade = get_cached_face_cascade()
-        if face_cascade is not None:
-            f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            faces = face_cascade.detectMultiScale(
-                f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
-            )
-            if len(faces) > 0:
-                fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-                face_cx = fx + fw / 2.0
-                face_cy = fy + fh * 0.45
+    if face_center and face_cascade is not None:
+        f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(
+            f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
+        )
+        if len(faces) > 0:
+            fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+            face_cx = fx + fw / 2.0
+            face_cy = fy + fh * 0.45
 
-                ideal_h = int(fh * 2.38)
-                ideal_w = int(ideal_h * target_ratio)
+            ideal_h = int(fh * 2.38)
+            ideal_w = int(ideal_h * target_ratio)
 
-                if ideal_w > cw or ideal_h > ch:
-                    if cw / float(ch) > target_ratio:
-                        crop_h = ch
-                        crop_w = int(crop_h * target_ratio)
-                    else:
-                        crop_w = cw
-                        crop_h = int(crop_w / target_ratio)
+            if ideal_w > cw or ideal_h > ch:
+                if cw / float(ch) > target_ratio:
+                    crop_h = ch
+                    crop_w = int(crop_h * target_ratio)
                 else:
-                    crop_w = ideal_w
-                    crop_h = ideal_h
+                    crop_w = cw
+                    crop_h = int(crop_w / target_ratio)
+            else:
+                crop_w = ideal_w
+                crop_h = ideal_h
 
-                x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
-                y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
-                cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
+            x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
+            y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
+            cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
 
     if cropped is None:
         if cw / float(ch) > target_ratio:
@@ -186,8 +184,55 @@ def auto_straighten_and_crop(
             y1 = (ch - crop_h) // 2
             cropped = img[y1:y1 + crop_h, :]
 
-    resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
-    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
+    return cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
+
+def auto_straighten_and_crop(
+    pil_img: Image.Image,
+    target_w_px=584,
+    target_h_px=932,
+    auto_trim_scan=True,
+    face_center=True,
+    smart_straight_only=True
+):
+    """Trả về (ảnh_đã_xử_lý, trạng_thái_xoay_nắn)."""
+    work_img = pil_img.convert("RGB")
+    if max(work_img.size) > MAX_IMAGE_SIDE:
+        work_img = work_img.copy()
+        work_img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
+
+    img = cv2.cvtColor(np.array(work_img), cv2.COLOR_RGB2BGR)
+    h, w = img.shape[:2]
+    face_cascade = get_cached_face_cascade() if (face_center or smart_straight_only) else None
+
+    if smart_straight_only and is_photo_already_straight(img, face_cascade):
+        resized = crop_to_target_ratio(img, target_w_px, target_h_px, None, face_center=False)
+        return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ nguyên (đã ngay)"
+
+    did_fix = False
+    if auto_trim_scan:
+        skew, found_box = estimate_skew_angle(img)
+        if found_box is not None:
+            x, y, bw, bh = found_box
+            if 0.3 <= abs(skew) <= 25.0:
+                img = rotate_image_white_bg(img, skew)
+                did_fix = True
+                found2 = detect_inner_photo_rect(img)
+                if found2 is not None:
+                    _, (x, y, bw, bh) = found2
+
+            pad_x = int(bw * 0.04)
+            pad_y = int(bh * 0.04)
+            x1 = max(0, x + pad_x)
+            y1 = max(0, y + pad_y)
+            x2 = min(w, x + bw - pad_x)
+            y2 = min(h, y + bh - pad_y)
+            if (x2 - x1) > 60 and (y2 - y1) > 60:
+                img = img[y1:y2, x1:x2]
+                did_fix = True
+
+    resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=face_center)
+    mode_label = "Đã xoay & nắn" if did_fix else "Đã căn lại khung"
+    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), mode_label
 
 # ==========================================
 # 3. ĐỌC FILE EXCEL LINH HOẠT
@@ -242,19 +287,21 @@ def cached_crop_image(
     target_w_px: int,
     target_h_px: int,
     auto_trim_scan: bool,
-    face_center: bool
-) -> bytes:
+    face_center: bool,
+    smart_straight_only: bool
+):
     pil = Image.open(io.BytesIO(img_bytes))
-    out_pil = auto_straighten_and_crop(
+    out_pil, mode_label = auto_straighten_and_crop(
         pil,
         target_w_px=target_w_px,
         target_h_px=target_h_px,
         auto_trim_scan=auto_trim_scan,
         face_center=face_center,
+        smart_straight_only=smart_straight_only,
     )
     buf = io.BytesIO()
     out_pil.save(buf, format="JPEG", quality=92)
-    return buf.getvalue()
+    return buf.getvalue(), mode_label
 
 # ==========================================
 # 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & KHÔNG ĐÈ VIỀN
@@ -359,8 +406,8 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)
     sec.page_height = Cm(29.7)
-    sec.top_margin = Cm(0.55)
-    sec.bottom_margin = Cm(0.55)
+    sec.top_margin = Cm(0.50)
+    sec.bottom_margin = Cm(0.50)
     sec.left_margin = Cm(0.30)
     sec.right_margin = Cm(0.30)
 
@@ -369,10 +416,10 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
     card_w = img_cell_w + txt_cell_w  # 10.0 cm = 100 mm
     gap_w = 0.40
     head_h = 1.05
-    body_h = 4.65  # +2 mm (+0.2 cm)
+    body_h = 4.85  # Tăng thêm 2 mm (+0.2 cm) so với 4.65 cm
 
     pic_w = 3.06
-    pic_h = 4.52
+    pic_h = 4.72
 
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
     b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
@@ -514,7 +561,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
 
         p_spacer = doc.add_paragraph()
         p_spacer.paragraph_format.space_before = Pt(0)
-        p_spacer.paragraph_format.space_after = Pt(4)
+        p_spacer.paragraph_format.space_after = Pt(3)
         p_spacer.paragraph_format.line_spacing = 1.0
         r_sp = p_spacer.add_run()
         r_sp.font.size = Pt(2)
@@ -527,7 +574,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> bytes:
 # 5. GIAO DIỆN STREAMLIT
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Xoay thẳng & Crop lọt lòng chuẩn khung Nguyễn Trình")
+st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Nhận diện ảnh ngay giữ nguyên, ảnh lệch mới xoay & nắn")
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
@@ -535,6 +582,10 @@ with st.sidebar:
         "Tên Hạng / Khóa in trên thẻ (Để trống = tự lấy từ Excel)",
         value="",
         placeholder="Ví dụ: CE-16 hoặc B01-K19"
+    )
+    smart_straight_only = st.checkbox(
+        "Ảnh đã ngay giữ nguyên (không xoay/nắn), lệch mới xử lý",
+        value=True
     )
     auto_trim = st.checkbox("Tự động cắt viền scan & xoay thẳng ảnh xéo", value=True)
     face_center = st.checkbox("Tự động nhận diện khuôn mặt để căn chuẩn", value=True)
@@ -606,18 +657,20 @@ if not df_students.empty:
         if matched_entry:
             matched_count += 1
             raw_filename, raw_bytes = matched_entry
-            cropped_bytes = cached_crop_image(
+            cropped_bytes, mode_label = cached_crop_image(
                 raw_bytes,
                 target_w_px=584,
-                target_h_px=892,
+                target_h_px=932,
                 auto_trim_scan=auto_trim,
-                face_center=face_center
+                face_center=face_center,
+                smart_straight_only=smart_straight_only
             )
             cards_data.append({
                 "name": st_name,
                 "course": st_course,
                 "file": raw_filename,
                 "image_bytes": cropped_bytes,
+                "mode": mode_label,
                 "status": "✅ Đã ghép"
             })
         elif not only_matched:
@@ -626,6 +679,7 @@ if not df_students.empty:
                 "course": st_course,
                 "file": "—",
                 "image_bytes": None,
+                "mode": "—",
                 "status": "⚠️ Thiếu ảnh"
             })
 
@@ -640,6 +694,7 @@ if not df_students.empty:
             "Họ và tên": c["name"],
             "Hạng/Khóa": clean_course_label(course_override) if course_override.strip() else clean_course_label(c["course"]),
             "File ảnh khớp": c["file"],
+            "Xử lý ảnh": c["mode"],
             "Trạng thái": c["status"]
         }
         for idx, c in enumerate(cards_data)
@@ -648,13 +703,13 @@ if not df_students.empty:
 
     preview_items = [c for c in cards_data if c.get("image_bytes")][:6]
     if preview_items:
-        st.write("**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn khung thẻ:**")
+        st.write("**Xem trước ảnh sau khi kiểm tra độ ngay/lệch:**")
         cols = st.columns(len(preview_items))
         for col, item in zip(cols, preview_items):
             with col:
                 st.image(
                     item["image_bytes"],
-                    caption=f"{item['name']}\n({clean_course_label(course_override) if course_override.strip() else clean_course_label(item['course'])})",
+                    caption=f"{item['name']} ({item['mode']})",
                     use_container_width=True
                 )
 

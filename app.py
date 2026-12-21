@@ -509,7 +509,7 @@ def build_cards_docx(
         sec.left_margin = Cm(0.80)
         sec.right_margin = Cm(0.80)
         img_cell_w = 3.04
-        txt_cell_w = 6.56  # Tổng chiều ngang khung thẻ = 96 mm
+        txt_cell_w = 6.16  # Tổng chiều ngang khung thẻ = 92 mm
         gap_w = 0.80
         head_h = 1.15
         body_h = 4.60
@@ -527,7 +527,7 @@ def build_cards_docx(
         sec.left_margin = Cm(0.30)
         sec.right_margin = Cm(0.30)
         img_cell_w = 3.20
-        txt_cell_w = 6.40  # Tổng chiều ngang khung thẻ = 96 mm
+        txt_cell_w = 6.00  # Tổng chiều ngang khung thẻ = 92 mm
         gap_w = 0.40
         head_h = 1.05
         body_h = 4.85

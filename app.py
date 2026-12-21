@@ -177,7 +177,8 @@ def auto_straighten_and_crop(
     auto_trim_scan=True,
     face_center=True,
     face_scale=2.38,
-    smart_straight_only=False
+    smart_straight_only=False,
+    face_offset_x=0.0
 ):
     work_img = pil_img.convert("RGB")
     if max(work_img.size) > MAX_IMAGE_SIDE:
@@ -249,22 +250,37 @@ def auto_straighten_and_crop(
                     crop_w = ideal_w
                     crop_h = ideal_h
 
-                x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
+                # face_offset_x: số dương dịch khuôn mặt sang phải trong ảnh đầu ra.
+                max_shift_x = max(0, cw - crop_w)
+                x1_base = face_cx - crop_w / 2.0
+                x1 = int(np.clip(x1_base - (face_offset_x / 100.0) * max_shift_x,
+                                 0, max_shift_x))
                 y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
                 cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
                 mode_parts.append("căn mặt")
 
     if cropped is None:
+        # Fallback khi không nhận diện được mặt: vẫn áp dụng zoom và căn ngang.
         if cw / float(ch) > target_ratio:
-            crop_h = ch
-            crop_w = int(crop_h * target_ratio)
-            x1 = (cw - crop_w) // 2
-            cropped = img[:, x1:x1 + crop_w]
+            base_h = ch
+            base_w = int(base_h * target_ratio)
         else:
-            crop_w = cw
-            crop_h = int(crop_w / target_ratio)
-            y1 = (ch - crop_h) // 2
-            cropped = img[y1:y1 + crop_h, :]
+            base_w = cw
+            base_h = int(base_w / target_ratio)
+
+        zoom_factor = 2.45 / max(float(face_scale), 0.1)
+        crop_w = max(1, min(cw, int(base_w / zoom_factor)))
+        crop_h = max(1, min(ch, int(crop_w / target_ratio)))
+        if crop_h > ch:
+            crop_h = ch
+            crop_w = max(1, min(cw, int(crop_h * target_ratio)))
+
+        max_shift_x = max(0, cw - crop_w)
+        x1 = int(np.clip((cw - crop_w) / 2.0 -
+                         (face_offset_x / 100.0) * max_shift_x, 0, max_shift_x))
+        y1 = int(np.clip((ch - crop_h) / 2.0, 0, max(0, ch - crop_h)))
+        cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
+        mode_parts.append("cắt giữa + zoom")
 
     resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
     label = ", ".join(mode_parts) if mode_parts else "giữ nguyên"
@@ -279,7 +295,8 @@ def cached_crop_image(
     face_center: bool,
     smart_straight_only: bool,
     trim_border: bool,
-    face_scale: float
+    face_scale: float,
+    face_offset_x: float
 ):
     pil = Image.open(io.BytesIO(img_bytes))
     out_pil, mode_label = auto_straighten_and_crop(
@@ -290,6 +307,7 @@ def cached_crop_image(
         face_center=face_center,
         face_scale=face_scale,
         smart_straight_only=smart_straight_only,
+        face_offset_x=face_offset_x,
     )
     buf = io.BytesIO()
     out_pil.save(buf, format="JPEG", quality=92)
@@ -795,12 +813,32 @@ with st.sidebar:
     auto_trim = st.checkbox("Tự động nắn độ nghiêng theo 2 mắt (tắt = không xoay)", value=True)
     face_center = st.checkbox("Tự động căn khuôn mặt đều nhau", value=True)
     face_scale = st.slider(
-        "Độ zoom khuôn mặt (nhỏ hơn = mặt to hơn)",
-        min_value=1.9,
-        max_value=3.1,
+        "Độ zoom khuôn mặt (kéo về trái = phóng to)",
+        min_value=1.60,
+        max_value=3.40,
         value=2.45,
-        step=0.05
+        step=0.05,
+        key="face_zoom_slider",
+        help="Giá trị nhỏ: ảnh cắt gần mặt hơn, khuôn mặt lớn hơn. Giá trị lớn: lấy rộng hơn."
     )
+    face_offset_x = st.slider(
+        "Căn ngang khuôn mặt (trái / phải)",
+        min_value=-10,
+        max_value=10,
+        value=0,
+        step=1,
+        key="face_horizontal_offset",
+        help="Số dương dịch khuôn mặt sang phải; số âm dịch khuôn mặt sang trái."
+    )
+
+    # Khi đổi zoom/căn ngang, xóa file Word cũ để tránh tải nhầm bản chưa cập nhật.
+    crop_settings = (face_scale, face_offset_x, face_center, auto_trim, trim_border, smart_straight_only)
+    if st.session_state.get("_last_crop_settings") != crop_settings:
+        st.session_state["_last_crop_settings"] = crop_settings
+        st.session_state.pop("student_docx_bytes", None)
+        st.session_state.pop("student_docx_name", None)
+        st.session_state.pop("teacher_docx_bytes", None)
+        st.session_state.pop("teacher_docx_name", None)
 
 s_layout = get_layout_params("student")
 t_layout = get_layout_params("teacher")
@@ -886,6 +924,7 @@ with tab_hoc_vien:
                     smart_straight_only,
                     trim_border,
                     face_scale,
+                    face_offset_x,
                 )
                 student_cards.append({
                     "name": st_name,
@@ -1096,6 +1135,7 @@ with tab_giao_vien:
                     smart_straight_only,
                     trim_border,
                     face_scale,
+                    face_offset_x,
                 )
                 teacher_cards.append({
                     "name": g_name,
@@ -1134,6 +1174,7 @@ with tab_giao_vien:
                     smart_straight_only,
                     trim_border,
                     face_scale,
+                    face_offset_x,
                 )
                 teacher_cards.append({
                     "name": g_name,

@@ -513,7 +513,7 @@ def build_cards_docx(
         gap_w = 0.80
         head_h = 1.15
         body_h = 4.60
-        pic_w = 2.92
+        pic_w = 2.62  # Giảm chiều ngang ảnh 3 mm, giữ nguyên chiều cao
         pic_h = 4.46
         gap_row_h = 0.28
         header_font_pt = 10.5
@@ -531,7 +531,7 @@ def build_cards_docx(
         gap_w = 0.40
         head_h = 1.05
         body_h = 4.85
-        pic_w = 3.06
+        pic_w = 2.76  # Giảm chiều ngang ảnh 3 mm, giữ nguyên chiều cao
         pic_h = 4.72
         gap_row_h = 0.0
         header_font_pt = 10.0

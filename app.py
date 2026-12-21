@@ -821,18 +821,10 @@ with st.sidebar:
         key="face_zoom_slider",
         help="Giá trị nhỏ: ảnh cắt gần mặt hơn, khuôn mặt lớn hơn. Giá trị lớn: lấy rộng hơn."
     )
-    face_offset_x = st.slider(
-        "Căn ngang khuôn mặt (trái / phải)",
-        min_value=-10,
-        max_value=10,
-        value=0,
-        step=1,
-        key="face_horizontal_offset",
-        help="Số dương dịch khuôn mặt sang phải; số âm dịch khuôn mặt sang trái."
-    )
+    st.caption("Căn ngang được chỉnh riêng cho từng ảnh ở phần xem trước. Mặc định 0 nên ảnh đã ngay sẽ không bị dịch.")
 
-    # Khi đổi zoom/căn ngang, xóa file Word cũ để tránh tải nhầm bản chưa cập nhật.
-    crop_settings = (face_scale, face_offset_x, face_center, auto_trim, trim_border, smart_straight_only)
+    # Khi đổi cấu hình xử lý chung, xóa file Word cũ để tránh tải nhầm bản chưa cập nhật.
+    crop_settings = (face_scale, face_center, auto_trim, trim_border, smart_straight_only)
     if st.session_state.get("_last_crop_settings") != crop_settings:
         st.session_state["_last_crop_settings"] = crop_settings
         st.session_state.pop("student_docx_bytes", None)
@@ -915,6 +907,13 @@ with tab_hoc_vien:
             if matched_entry:
                 matched_count += 1
                 raw_filename, raw_bytes = matched_entry
+                safe_person_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(st_name))[:60]
+                with st.expander(f"Căn ngang riêng: {st_name}", expanded=False):
+                    photo_offset_x = st.slider(
+                        "Dịch ảnh trái / phải (%)", -15, 15, 0, 1,
+                        key=f"student_offset_{safe_person_key}",
+                        help="0 = giữ nguyên vị trí. Chỉ ảnh này bị tác động."
+                    )
                 cropped_bytes, mode_label = cached_crop_image(
                     raw_bytes,
                     s_layout["target_w_px"],
@@ -924,7 +923,7 @@ with tab_hoc_vien:
                     smart_straight_only,
                     trim_border,
                     face_scale,
-                    face_offset_x,
+                    photo_offset_x,
                 )
                 student_cards.append({
                     "name": st_name,
@@ -1126,6 +1125,13 @@ with tab_giao_vien:
 
             if raw_bytes:
                 matched_g += 1
+                safe_person_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(g_name))[:60]
+                with st.expander(f"Căn ngang riêng: {g_name}", expanded=False):
+                    photo_offset_x = st.slider(
+                        "Dịch ảnh trái / phải (%)", -15, 15, 0, 1,
+                        key=f"teacher_template_offset_{safe_person_key}",
+                        help="0 = giữ nguyên vị trí. Chỉ ảnh giáo viên này bị tác động."
+                    )
                 cropped_bytes, mode_label = cached_crop_image(
                     raw_bytes,
                     t_layout["target_w_px"],
@@ -1135,7 +1141,7 @@ with tab_giao_vien:
                     smart_straight_only,
                     trim_border,
                     face_scale,
-                    face_offset_x,
+                    photo_offset_x,
                 )
                 teacher_cards.append({
                     "name": g_name,
@@ -1165,6 +1171,13 @@ with tab_giao_vien:
             if matched_entry:
                 matched_g += 1
                 raw_filename, raw_bytes = matched_entry
+                safe_person_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(g_name))[:60]
+                with st.expander(f"Căn ngang riêng: {g_name}", expanded=False):
+                    photo_offset_x = st.slider(
+                        "Dịch ảnh trái / phải (%)", -15, 15, 0, 1,
+                        key=f"teacher_manual_offset_{safe_person_key}",
+                        help="0 = giữ nguyên vị trí. Chỉ ảnh giáo viên này bị tác động."
+                    )
                 cropped_bytes, mode_label = cached_crop_image(
                     raw_bytes,
                     t_layout["target_w_px"],
@@ -1174,7 +1187,7 @@ with tab_giao_vien:
                     smart_straight_only,
                     trim_border,
                     face_scale,
-                    face_offset_x,
+                    photo_offset_x,
                 )
                 teacher_cards.append({
                     "name": g_name,

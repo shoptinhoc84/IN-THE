@@ -273,11 +273,9 @@ def auto_straighten_and_crop(
                     crop_w = ideal_w
                     crop_h = ideal_h
 
-                # face_offset_x: số dương dịch khuôn mặt sang phải trong ảnh đầu ra.
-                max_shift_x = max(0, cw - crop_w)
-                x1_base = face_cx - crop_w / 2.0
-                x1 = int(np.clip(x1_base - (face_offset_x / 100.0) * max_shift_x,
-                                 0, max_shift_x))
+                # Căn ngang được áp dụng sau khi resize để vẫn có tác dụng
+                # cả khi khung crop đã chiếm hết chiều ngang ảnh gốc.
+                x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
                 y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
                 cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
                 mode_parts.append("căn mặt")
@@ -298,14 +296,27 @@ def auto_straighten_and_crop(
             crop_h = ch
             crop_w = max(1, min(cw, int(crop_h * target_ratio)))
 
-        max_shift_x = max(0, cw - crop_w)
-        x1 = int(np.clip((cw - crop_w) / 2.0 -
-                         (face_offset_x / 100.0) * max_shift_x, 0, max_shift_x))
+        x1 = int(np.clip((cw - crop_w) / 2.0, 0, max(0, cw - crop_w)))
         y1 = int(np.clip((ch - crop_h) / 2.0, 0, max(0, ch - crop_h)))
         cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
         mode_parts.append("cắt giữa + zoom")
 
     resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
+
+    # Dịch trực tiếp ảnh đầu ra: không phụ thuộc phần chiều ngang dư của ảnh gốc.
+    # Số dương đưa khuôn mặt sang phải; số âm đưa sang trái.
+    if abs(float(face_offset_x)) > 0.001:
+        shift_px = int(round((float(face_offset_x) / 100.0) * target_w_px))
+        if shift_px != 0:
+            M = np.float32([[1, 0, shift_px], [0, 1, 0]])
+            resized = cv2.warpAffine(
+                resized, M, (target_w_px, target_h_px),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(255, 255, 255)
+            )
+        mode_parts.append(f"căn ngang {face_offset_x:+.0f}%")
+
     label = ", ".join(mode_parts) if mode_parts else "giữ nguyên"
     return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), label
 

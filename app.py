@@ -63,6 +63,29 @@ def remove_accents(text: str) -> str:
     return "".join([c for c in nfkd if not unicodedata.combining(c)]).upper()
 
 
+
+def show_compact_horizontal_adjustment(names, select_key: str, slider_prefix: str):
+    """Chỉ hiển thị một bộ chọn + một thanh căn ngang cho một ảnh tại một thời điểm."""
+    names = list(dict.fromkeys([str(n) for n in names if str(n).strip()]))
+    if not names:
+        return
+    st.markdown("**Căn ngang ảnh riêng lẻ (không ảnh hưởng ảnh khác)**")
+    selected_name = st.selectbox(
+        "Chọn học viên / giáo viên cần chỉnh",
+        names,
+        key=select_key,
+        label_visibility="collapsed"
+    )
+    safe_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(selected_name))[:60]
+    slider_key = f"{slider_prefix}_{safe_key}"
+    st.slider(
+        f"Căn ngang: {selected_name} · trái / phải (%)",
+        min_value=-15, max_value=15, step=1,
+        value=int(st.session_state.get(slider_key, 0)),
+        key=slider_key,
+        help="0 = giữ nguyên ảnh. Chỉ ảnh đang chọn được dịch; các ảnh khác không thay đổi."
+    )
+
 def clean_course_label(raw_val: str, default_val: str = "CE-16") -> str:
     s = re.sub(r"\s+", " ", str(raw_val or "")).strip()
     if not s or s.lower() == "nan":
@@ -898,6 +921,16 @@ with tab_hoc_vien:
         student_cards = []
         matched_count = 0
 
+        matched_student_names = []
+        for _, row in df_students.iterrows():
+            _name = row["Họ và tên"]
+            _norm = normalize_name(_name)
+            if s_exact.get(_norm) or s_no_accent.get(remove_accents(_norm)):
+                matched_student_names.append(_name)
+        show_compact_horizontal_adjustment(
+            matched_student_names, "student_offset_person", "student_offset"
+        )
+
         for _, row in df_students.iterrows():
             st_name = row["Họ và tên"]
             st_course = row["Hạng_Khóa"]
@@ -908,12 +941,7 @@ with tab_hoc_vien:
                 matched_count += 1
                 raw_filename, raw_bytes = matched_entry
                 safe_person_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(st_name))[:60]
-                with st.expander(f"Căn ngang riêng: {st_name}", expanded=False):
-                    photo_offset_x = st.slider(
-                        "Dịch ảnh trái / phải (%)", -15, 15, 0, 1,
-                        key=f"student_offset_{safe_person_key}",
-                        help="0 = giữ nguyên vị trí. Chỉ ảnh này bị tác động."
-                    )
+                photo_offset_x = int(st.session_state.get(f"student_offset_{safe_person_key}", 0))
                 cropped_bytes, mode_label = cached_crop_image(
                     raw_bytes,
                     s_layout["target_w_px"],
@@ -1114,6 +1142,16 @@ with tab_giao_vien:
     matched_g = 0
 
     if teacher_template_items:
+        available_template_names = []
+        for _item in teacher_template_items:
+            _n = _item["name"]
+            _norm = normalize_name(_n)
+            _override = g_exact.get(_norm) or g_no_accent.get(remove_accents(_norm))
+            if (_override and _override[1]) or _item.get("image_bytes"):
+                available_template_names.append(_n)
+        show_compact_horizontal_adjustment(
+            available_template_names, "teacher_template_offset_person", "teacher_template_offset"
+        )
         for item in teacher_template_items:
             g_name = item["name"]
             g_course = item["course"]
@@ -1126,12 +1164,7 @@ with tab_giao_vien:
             if raw_bytes:
                 matched_g += 1
                 safe_person_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(g_name))[:60]
-                with st.expander(f"Căn ngang riêng: {g_name}", expanded=False):
-                    photo_offset_x = st.slider(
-                        "Dịch ảnh trái / phải (%)", -15, 15, 0, 1,
-                        key=f"teacher_template_offset_{safe_person_key}",
-                        help="0 = giữ nguyên vị trí. Chỉ ảnh giáo viên này bị tác động."
-                    )
+                photo_offset_x = int(st.session_state.get(f"teacher_template_offset_{safe_person_key}", 0))
                 cropped_bytes, mode_label = cached_crop_image(
                     raw_bytes,
                     t_layout["target_w_px"],
@@ -1162,6 +1195,15 @@ with tab_giao_vien:
                 })
 
     elif not df_teachers.empty:
+        available_manual_names = []
+        for _, _row in df_teachers.iterrows():
+            _n = _row["Họ và tên"]
+            _norm = normalize_name(_n)
+            if g_exact.get(_norm) or g_no_accent.get(remove_accents(_norm)):
+                available_manual_names.append(_n)
+        show_compact_horizontal_adjustment(
+            available_manual_names, "teacher_manual_offset_person", "teacher_manual_offset"
+        )
         for _, row in df_teachers.iterrows():
             g_name = row["Họ và tên"]
             g_course = row["Hạng_Khóa"]
@@ -1172,12 +1214,7 @@ with tab_giao_vien:
                 matched_g += 1
                 raw_filename, raw_bytes = matched_entry
                 safe_person_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(g_name))[:60]
-                with st.expander(f"Căn ngang riêng: {g_name}", expanded=False):
-                    photo_offset_x = st.slider(
-                        "Dịch ảnh trái / phải (%)", -15, 15, 0, 1,
-                        key=f"teacher_manual_offset_{safe_person_key}",
-                        help="0 = giữ nguyên vị trí. Chỉ ảnh giáo viên này bị tác động."
-                    )
+                photo_offset_x = int(st.session_state.get(f"teacher_manual_offset_{safe_person_key}", 0))
                 cropped_bytes, mode_label = cached_crop_image(
                     raw_bytes,
                     t_layout["target_w_px"],

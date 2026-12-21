@@ -74,7 +74,7 @@ def clean_course_label(raw_val: str, default_val: str = "CE-16") -> str:
 
 
 # ==========================================
-# 2. TỰ ĐỘNG CẮT VIỀN SCAN (CODE CŨ) & CROP CHUẨN KHUNG ẢNH THẺ
+# 2. TỰ ĐỘNG CẮT VIỀN SCAN, NẮN THẲNG 2 LỚP (CẠNH/KHUNG + 2 MẮT) & CROP CHUẨN
 # ==========================================
 def _load_haar_cascade(filename: str):
     data_obj = getattr(cv2, "data", None)
@@ -110,6 +110,14 @@ def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
 
+def _normalize_skew_deg(angle_deg: float) -> float:
+    a = float(angle_deg)
+    while a > 45.0:
+        a -= 90.0
+    while a < -45.0:
+        a += 90.0
+    return a
+
 def detect_inner_photo_rect(img: np.ndarray):
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -127,13 +135,125 @@ def detect_inner_photo_rect(img: np.ndarray):
         area = bw * bh
         ratio = area / float(max(w * h, 1))
         aspect = bw / float(max(bh, 1))
-        if 0.25 < ratio < 0.92 and 0.50 < aspect < 0.95 and area > best_area:
+        if 0.25 < ratio < 0.94 and 0.48 < aspect < 1.05 and area > best_area:
             best_area = area
             best_rect = (c, (x, y, bw, bh))
     return best_rect
 
-def trim_white_margins_strict(img: np.ndarray, border_thresh: int = 238, max_trim_ratio: float = 0.22) -> np.ndarray:
-    """Cắt sát viền giấy trắng / chữ 'Kính...' dính ở mép ngoài sau khi tách khung ảnh."""
+def detect_line_skew_deg(img: np.ndarray):
+    """Dò góc nghiêng từ các cạnh thẳng dài (mép scan, khung ảnh, đường ngang/dọc)."""
+    h, w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    edges = cv2.Canny(blur, 45, 135)
+
+    min_len = max(50, int(min(h, w) * 0.28))
+    lines = cv2.HoughLinesP(
+        edges,
+        rho=1,
+        theta=np.pi / 180.0,
+        threshold=45,
+        minLineLength=min_len,
+        maxLineGap=12
+    )
+    if lines is None or len(lines) == 0:
+        return None
+
+    angles = []
+    weights = []
+    for line in lines:
+        x1, y1, x2, y2 = line[0]
+        dx = float(x2 - x1)
+        dy = float(y2 - y1)
+        length = float(np.hypot(dx, dy))
+        if length < min_len:
+            continue
+        deg = float(np.degrees(np.arctan2(dy, dx)))
+        if abs(deg) <= 25.0:
+            skew = deg
+        elif 65.0 <= deg <= 115.0:
+            skew = deg - 90.0
+        elif -115.0 <= deg <= -65.0:
+            skew = deg + 90.0
+        else:
+            continue
+        angles.append(skew)
+        weights.append(length)
+
+    if not angles:
+        return None
+
+    arr_a = np.array(angles, dtype=np.float32)
+    arr_w = np.array(weights, dtype=np.float32)
+    median_a = float(np.median(arr_a))
+    mask = np.abs(arr_a - median_a) <= 6.0
+    if not np.any(mask):
+        return None
+    weighted_skew = float(np.sum(arr_a[mask] * arr_w[mask]) / max(np.sum(arr_w[mask]), 1e-6))
+    if 0.35 <= abs(weighted_skew) <= 25.0:
+        return weighted_skew
+    return None
+
+def detect_eye_skew_deg(img: np.ndarray, face_cascade):
+    """Dò góc nghiêng theo 2 mắt trong vùng mắt phía trên khuôn mặt."""
+    if face_cascade is None:
+        return None
+    eye_cascade = get_cached_eye_cascade()
+    if eye_cascade is None:
+        return None
+
+    h, w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    faces = face_cascade.detectMultiScale(
+        gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(w * 0.14), int(h * 0.14))
+    )
+    if len(faces) == 0:
+        return None
+
+    fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+    roi_y1 = fy + int(fh * 0.16)
+    roi_y2 = fy + int(fh * 0.56)
+    roi_x1 = fx + int(fw * 0.08)
+    roi_x2 = fx + int(fw * 0.92)
+    eye_roi = gray[max(0, roi_y1):min(h, roi_y2), max(0, roi_x1):min(w, roi_x2)]
+    if eye_roi.size == 0:
+        return None
+
+    eyes = eye_cascade.detectMultiScale(
+        eye_roi,
+        scaleFactor=1.08,
+        minNeighbors=4,
+        minSize=(max(14, int(fw * 0.12)), max(10, int(fh * 0.08)))
+    )
+    if len(eyes) < 2:
+        return None
+
+    eyes_sorted = sorted(eyes, key=lambda e: e[2] * e[3], reverse=True)
+    centers = []
+    for (ex, ey, ew, eh) in eyes_sorted:
+        cx = ex + ew / 2.0
+        cy = ey + eh / 2.0
+        if all(abs(cx - prev[0]) > fw * 0.18 for prev in centers):
+            centers.append((cx, cy))
+        if len(centers) == 2:
+            break
+
+    if len(centers) < 2:
+        return None
+
+    centers.sort(key=lambda c: c[0])
+    (lx, ly), (rx, ry) = centers
+    dx = rx - lx
+    if dx < fw * 0.18:
+        return None
+
+    angle_deg = float(np.degrees(np.arctan2(ry - ly, dx)))
+    if 0.6 <= abs(angle_deg) <= 22.0:
+        return angle_deg
+    return None
+
+def trim_white_margins_strict(img: np.ndarray, border_thresh: int = 236, max_trim_ratio: float = 0.22) -> np.ndarray:
+    """Cắt sát viền giấy trắng / vệt đen mép scan / chữ dính ở 4 cạnh."""
     h, w = img.shape[:2]
     if h < 80 or w < 60:
         return img
@@ -158,11 +278,21 @@ def trim_white_margins_strict(img: np.ndarray, border_thresh: int = 238, max_tri
     while (w - right) < max_t_w and float(np.mean(gray[:, right - 1])) > border_thresh:
         right -= 1
 
+    edge_strip = max(4, int(min(h, w) * 0.03))
+    if top < edge_strip and float(np.mean(gray[0:edge_strip, :])) < 95:
+        top = edge_strip
+    if (h - bottom) < edge_strip and float(np.mean(gray[h - edge_strip:h, :])) < 95:
+        bottom = h - edge_strip
+    if left < edge_strip and float(np.mean(gray[:, 0:edge_strip])) < 95:
+        left = edge_strip
+    if (w - right) < edge_strip and float(np.mean(gray[:, w - edge_strip:w])) < 95:
+        right = w - edge_strip
+
     bottom_search_start = int(h * 0.82)
     for y in range(bottom_search_start, h):
         row_dark = float(np.mean(gray[y, :] < 120))
         if row_dark > 0.08:
-            if y > int(h * 0.86) and float(np.mean(gray[y - 6:y - 2, :])) > 225:
+            if y > int(h * 0.86) and float(np.mean(gray[max(0, y - 6):max(1, y - 2), :])) > 225:
                 bottom = min(bottom, y - 2)
                 break
 
@@ -177,7 +307,8 @@ def auto_straighten_and_crop(
     auto_trim_scan=True,
     face_center=True,
     face_scale=2.38,
-    smart_straight_only=False
+    smart_straight_only=False,
+    enable_eye_straighten=True
 ):
     work_img = pil_img.convert("RGB")
     if max(work_img.size) > MAX_IMAGE_SIDE:
@@ -187,28 +318,38 @@ def auto_straighten_and_crop(
     img = cv2.cvtColor(np.array(work_img), cv2.COLOR_RGB2BGR)
     h, w = img.shape[:2]
     mode_parts = []
+    face_cascade = get_cached_face_cascade()
+    threshold_deg = 1.2 if smart_straight_only else 0.35
 
     if auto_trim_scan:
         found = detect_inner_photo_rect(img)
+        rect_skew = None
         if found is not None:
             c, (x, y, bw, bh) = found
             rect = cv2.minAreaRect(c)
             (_, _), (rw, rh), angle = rect
             skew = angle if rw < rh else angle + 90
-            if skew > 45:
-                skew -= 90
-            elif skew < -45:
-                skew += 90
+            skew = _normalize_skew_deg(skew)
+            if 0.35 <= abs(skew) <= 25.0:
+                rect_skew = skew
 
-            if (not smart_straight_only or abs(skew) >= 1.2) and 0.3 <= abs(skew) <= 25.0:
-                img = rotate_image_white_bg(img, skew)
-                mode_parts.append(f"nắn {skew:+.1f}°")
-                found2 = detect_inner_photo_rect(img)
-                if found2 is not None:
-                    _, (x, y, bw, bh) = found2
+        line_skew = detect_line_skew_deg(img)
+        chosen_skew = rect_skew
+        if chosen_skew is None and line_skew is not None:
+            chosen_skew = line_skew
+        elif chosen_skew is not None and line_skew is not None:
+            if chosen_skew * line_skew > 0 and abs(chosen_skew - line_skew) < 5.0:
+                chosen_skew = 0.6 * chosen_skew + 0.4 * line_skew
 
-            pad_x = int(bw * 0.04)
-            pad_y = int(bh * 0.04)
+        if chosen_skew is not None and abs(chosen_skew) >= threshold_deg:
+            img = rotate_image_white_bg(img, chosen_skew)
+            mode_parts.append(f"nắn {chosen_skew:+.1f}°")
+
+        found2 = detect_inner_photo_rect(img)
+        if found2 is not None:
+            _, (x, y, bw, bh) = found2
+            pad_x = int(bw * 0.03)
+            pad_y = int(bh * 0.03)
             x1 = max(0, x + pad_x)
             y1 = max(0, y + pad_y)
             x2 = min(w, x + bw - pad_x)
@@ -219,40 +360,47 @@ def auto_straighten_and_crop(
 
         img = trim_white_margins_strict(img)
 
+    if enable_eye_straighten:
+        eye_skew = detect_eye_skew_deg(img, face_cascade)
+        eye_thresh = 1.4 if smart_straight_only else 0.7
+        if eye_skew is not None and abs(eye_skew) >= eye_thresh:
+            img = rotate_image_white_bg(img, eye_skew)
+            mode_parts.append(f"mắt {eye_skew:+.1f}°")
+            if auto_trim_scan:
+                img = trim_white_margins_strict(img)
+
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
     cropped = None
 
-    if face_center:
-        face_cascade = get_cached_face_cascade()
-        if face_cascade is not None:
-            f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            faces = face_cascade.detectMultiScale(
-                f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
-            )
-            if len(faces) > 0:
-                fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-                face_cx = fx + fw / 2.0
-                face_cy = fy + fh * 0.45
+    if face_center and face_cascade is not None:
+        f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(
+            f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
+        )
+        if len(faces) > 0:
+            fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+            face_cx = fx + fw / 2.0
+            face_cy = fy + fh * 0.45
 
-                ideal_h = int(fh * face_scale)
-                ideal_w = int(ideal_h * target_ratio)
+            ideal_h = int(fh * face_scale)
+            ideal_w = int(ideal_h * target_ratio)
 
-                if ideal_w > cw or ideal_h > ch:
-                    if cw / float(ch) > target_ratio:
-                        crop_h = ch
-                        crop_w = int(crop_h * target_ratio)
-                    else:
-                        crop_w = cw
-                        crop_h = int(crop_w / target_ratio)
+            if ideal_w > cw or ideal_h > ch:
+                if cw / float(ch) > target_ratio:
+                    crop_h = ch
+                    crop_w = int(crop_h * target_ratio)
                 else:
-                    crop_w = ideal_w
-                    crop_h = ideal_h
+                    crop_w = cw
+                    crop_h = int(crop_w / target_ratio)
+            else:
+                crop_w = ideal_w
+                crop_h = ideal_h
 
-                x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
-                y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
-                cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
-                mode_parts.append("căn mặt")
+            x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
+            y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
+            cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
+            mode_parts.append("căn mặt")
 
     if cropped is None:
         if cw / float(ch) > target_ratio:
@@ -290,940 +438,8 @@ def cached_crop_image(
         face_center=face_center,
         face_scale=face_scale,
         smart_straight_only=smart_straight_only,
+        enable_eye_straighten=auto_trim_scan,
     )
     buf = io.BytesIO()
     out_pil.save(buf, format="JPEG", quality=92)
     return buf.getvalue(), mode_label
-
-
-# ==========================================
-# 3. ĐỌC FILE EXCEL & DOCX MẪU PHÙ HIỆU GIÁO VIÊN
-# ==========================================
-def load_person_excel(excel_bytes: bytes, sheet_name: str, default_course: str = "CE-16") -> pd.DataFrame:
-    df_raw = pd.read_excel(io.BytesIO(excel_bytes), sheet_name=sheet_name, header=None)
-    header_row = 0
-    for idx, row in df_raw.iterrows():
-        row_str = " ".join([str(v).lower() for v in row.values if pd.notna(v)])
-        if "họ tên" in row_str or "họ và tên" in row_str:
-            header_row = idx
-            break
-
-    df = pd.read_excel(io.BytesIO(excel_bytes), sheet_name=sheet_name, header=header_row)
-    df.columns = [str(c).strip() for c in df.columns]
-
-    name_col = None
-    for c in df.columns:
-        cl = c.lower()
-        if "họ tên" in cl or "họ và tên" in cl:
-            name_col = c
-            break
-    if not name_col:
-        return pd.DataFrame()
-
-    class_col = None
-    for key in ["hạng đào tạo", "hạng dạy", "khóa học", "hạng", "khóa"]:
-        for c in df.columns:
-            if key in c.lower():
-                class_col = c
-                break
-        if class_col:
-            break
-
-    result = pd.DataFrame()
-    result["Họ và tên"] = df[name_col].dropna().astype(str).str.strip()
-    result = result[result["Họ và tên"] != ""].copy()
-    result["Họ và tên"] = result["Họ và tên"].str.upper()
-
-    if class_col:
-        raw_class = df.loc[result.index, class_col].fillna("").astype(str).str.strip()
-        result["Hạng_Khóa"] = raw_class.apply(lambda v: clean_course_label(v, default_course))
-    else:
-        result["Hạng_Khóa"] = default_course
-
-    result.reset_index(drop=True, inplace=True)
-    return result
-
-
-def parse_teacher_docx_template(docx_bytes: bytes) -> list:
-    """Trích danh sách (tên, hạng, ảnh) từ file .docx mẫu phù hiệu giáo viên."""
-    doc = docx.Document(io.BytesIO(docx_bytes))
-    rel_map = {
-        rel.rId: rel.target_part.blob
-        for rel in doc.part.rels.values()
-        if "image" in str(rel.reltype)
-    }
-
-    extracted = []
-    for table in doc.tables:
-        for row in table.rows:
-            row_texts = []
-            row_imgs = []
-            for cell in row.cells:
-                txt = " ".join(
-                    p.text.strip() for p in cell.paragraphs if p.text and p.text.strip()
-                )
-                if txt:
-                    row_texts.append(txt)
-                for blip in cell._tc.xpath(".//*[local-name()='blip']"):
-                    rid = blip.get(qn("r:embed"))
-                    if rid and rid in rel_map:
-                        row_imgs.append(rel_map[rid])
-
-            joined = " | ".join(row_texts)
-            if "GIÁO VIÊN DẠY LÁI XE" not in joined.upper():
-                continue
-
-            if re.search(r"\bBỎ\b", joined.upper()) and not row_imgs:
-                continue
-
-            name_val = ""
-            course_val = "B2"
-            for t in row_texts:
-                tu = t.strip().upper()
-                if "TRUNG TÂM" in tu or "NGUYỄN TRÌNH" in tu or "GIÁO VIÊN DẠY LÁI XE" in tu:
-                    continue
-                m_rank = re.search(r"(?:DẠY|HỌC)\s+LÁI\s+XE\s+HẠNG\s*[:\-]?\s*([A-Z0-9]+)", tu)
-                if m_rank:
-                    course_val = m_rank.group(1).strip()
-                elif not name_val and tu != "BỎ":
-                    name_val = re.sub(r"\s+", " ", tu)
-
-            if name_val:
-                extracted.append({
-                    "name": name_val,
-                    "course": course_val,
-                    "image_bytes": row_imgs[0] if row_imgs else None,
-                    "file": "(Từ file .docx mẫu)"
-                })
-    return extracted
-
-
-# ==========================================
-# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & KHỚP TỶ LỆ ẢNH
-# ==========================================
-def cm_to_dxa(cm_val: float) -> int:
-    return int(round(cm_val * 566.929))
-
-
-def set_fixed_table_layout(table, col_widths_cm: list):
-    tblPr = table._tbl.tblPr
-    for old in tblPr.findall(qn("w:tblW")):
-        tblPr.remove(old)
-    tblW = OxmlElement("w:tblW")
-    tblW.set(qn("w:w"), str(sum(cm_to_dxa(w) for w in col_widths_cm)))
-    tblW.set(qn("w:type"), "dxa")
-    tblPr.append(tblW)
-
-    for old in tblPr.findall(qn("w:tblLayout")):
-        tblPr.remove(old)
-    tblLayout = OxmlElement("w:tblLayout")
-    tblLayout.set(qn("w:type"), "fixed")
-    tblPr.append(tblLayout)
-
-    for old in tblPr.findall(qn("w:tblCellMar")):
-        tblPr.remove(old)
-    tblCellMar = OxmlElement("w:tblCellMar")
-    for m in ("top", "bottom", "left", "right"):
-        node = OxmlElement(f"w:{m}")
-        node.set(qn("w:w"), "0")
-        node.set(qn("w:type"), "dxa")
-        tblCellMar.append(node)
-    tblPr.append(tblCellMar)
-
-    tblGrid = table._tbl.tblGrid
-    for child in list(tblGrid):
-        tblGrid.remove(child)
-    for w in col_widths_cm:
-        gridCol = OxmlElement("w:gridCol")
-        gridCol.set(qn("w:w"), str(cm_to_dxa(w)))
-        tblGrid.append(gridCol)
-
-
-def set_cell_width_dxa(cell, width_cm: float):
-    tcPr = cell._tc.get_or_add_tcPr()
-    for old in tcPr.findall(qn("w:tcW")):
-        tcPr.remove(old)
-    tcW = OxmlElement("w:tcW")
-    tcW.set(qn("w:w"), str(cm_to_dxa(width_cm)))
-    tcW.set(qn("w:type"), "dxa")
-    tcPr.append(tcW)
-
-
-def set_cell_border(cell, **kwargs):
-    tc = cell._tc
-    tcPr = tc.get_or_add_tcPr()
-    for old in tcPr.findall(qn("w:tcBorders")):
-        tcPr.remove(old)
-    tcBorders = OxmlElement("w:tcBorders")
-    tcPr.append(tcBorders)
-    for edge in ("top", "left", "bottom", "right"):
-        edge_data = kwargs.get(edge)
-        if edge_data:
-            tag = f"w:{edge}"
-            element = OxmlElement(tag)
-            tcBorders.append(element)
-            for key in ["sz", "val", "color", "space"]:
-                if key in edge_data:
-                    element.set(qn(f"w:{key}"), str(edge_data[key]))
-
-
-def set_cell_fill(cell, hex_color: str = "FFFFFF"):
-    tcPr = cell._tc.get_or_add_tcPr()
-    for old in tcPr.findall(qn("w:shd")):
-        tcPr.remove(old)
-    shd = OxmlElement("w:shd")
-    shd.set(qn("w:val"), "clear")
-    shd.set(qn("w:color"), "auto")
-    shd.set(qn("w:fill"), hex_color)
-    tcPr.append(shd)
-
-
-def set_cell_margins(cell, top=0, bottom=0, left=0, right=0):
-    tc = cell._tc
-    tcPr = tc.get_or_add_tcPr()
-    for old in tcPr.findall(qn("w:tcMar")):
-        tcPr.remove(old)
-    tcMar = OxmlElement("w:tcMar")
-    for m, val in [("top", top), ("bottom", bottom), ("left", left), ("right", right)]:
-        node = OxmlElement(f"w:{m}")
-        node.set(qn("w:w"), str(val))
-        node.set(qn("w:type"), "dxa")
-        tcMar.append(node)
-    tcPr.append(tcMar)
-
-
-def prevent_row_split(row):
-    trPr = row._tr.get_or_add_trPr()
-    trPr.append(OxmlElement("w:cantSplit"))
-
-
-def set_exact_row_height(row, height_cm: float):
-    trPr = row._tr.get_or_add_trPr()
-    for old in trPr.findall(qn("w:trHeight")):
-        trPr.remove(old)
-    trHeight = OxmlElement("w:trHeight")
-    trHeight.set(qn("w:val"), str(cm_to_dxa(height_cm)))
-    trHeight.set(qn("w:hRule"), "exact")
-    trPr.append(trHeight)
-
-
-def set_paragraph_keep_with_next(paragraph, keep_next=True, keep_together=True):
-    pPr = paragraph._p.get_or_add_pPr()
-    if keep_next and pPr.find(qn("w:keepNext")) is None:
-        pPr.append(OxmlElement("w:keepNext"))
-    if keep_together and pPr.find(qn("w:keepLines")) is None:
-        pPr.append(OxmlElement("w:keepLines"))
-
-
-def get_layout_params(layout_mode: str = "student"):
-    if layout_mode == "teacher":
-        return dict(
-            top_margin=0.75,
-            bottom_margin=0.75,
-            left_margin=0.80,
-            right_margin=0.80,
-            img_cell_w=3.04,
-            txt_cell_w=6.56,
-            gap_w=0.80,
-            head_h=1.15,
-            body_h=4.60,
-            pic_w=2.92,
-            pic_h=4.48,
-            gap_row_h=0.28,
-            header_font_pt=10.5,
-            header_bold=True,
-            role_font_pt=13.5,
-            txt_pad=dict(top=40, bottom=40, left=50, right=50),
-            img_pad=dict(top=10, bottom=10, left=10, right=10),
-            target_w_px=584,
-            target_h_px=896,
-        )
-    return dict(
-        top_margin=0.50,
-        bottom_margin=0.50,
-        left_margin=0.30,
-        right_margin=0.30,
-        img_cell_w=3.20,
-        txt_cell_w=6.40,
-        gap_w=0.40,
-        head_h=1.05,
-        body_h=4.85,
-        pic_w=3.08,
-        pic_h=4.73,
-        gap_row_h=0.0,
-        header_font_pt=10.0,
-        header_bold=False,
-        role_font_pt=13.0,
-        txt_pad=dict(top=30, bottom=30, left=45, right=45),
-        img_pad=dict(top=10, bottom=10, left=10, right=10),
-        target_w_px=584,
-        target_h_px=897,
-    )
-
-
-def build_cards_docx(
-    cards_data: list,
-    course_override: str = "",
-    role_title: str = "HỌC VIÊN TẬP LÁI XE",
-    rank_prefix: str = "TẬP LÁI XE HẠNG:",
-    default_course: str = "CE-16",
-    layout_mode: str = "student"
-) -> bytes:
-    doc = docx.Document()
-    sec = doc.sections[0]
-    sec.page_width = Cm(21.0)
-    sec.page_height = Cm(29.7)
-
-    p = get_layout_params(layout_mode)
-    sec.top_margin = Cm(p["top_margin"])
-    sec.bottom_margin = Cm(p["bottom_margin"])
-    sec.left_margin = Cm(p["left_margin"])
-    sec.right_margin = Cm(p["right_margin"])
-
-    img_cell_w = p["img_cell_w"]
-    txt_cell_w = p["txt_cell_w"]
-    gap_w = p["gap_w"]
-    head_h = p["head_h"]
-    body_h = p["body_h"]
-    pic_w = p["pic_w"]
-    pic_h = p["pic_h"]
-    gap_row_h = p["gap_row_h"]
-    header_font_pt = p["header_font_pt"]
-    header_bold = p["header_bold"]
-    role_font_pt = p["role_font_pt"]
-    txt_pad = p["txt_pad"]
-    img_pad = p["img_pad"]
-
-    card_w = img_cell_w + txt_cell_w
-    b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
-    b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
-
-    normal_style = doc.styles["Normal"]
-    normal_style.paragraph_format.space_before = Pt(0)
-    normal_style.paragraph_format.space_after = Pt(0)
-
-    for i in range(0, len(cards_data), 2):
-        table = doc.add_table(rows=2, cols=5)
-        table.alignment = WD_TABLE_ALIGNMENT.CENTER
-        table.autofit = False
-        set_fixed_table_layout(table, [img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w])
-
-        r_head = table.rows[0]
-        r_body = table.rows[1]
-        prevent_row_split(r_head)
-        prevent_row_split(r_body)
-        set_exact_row_height(r_head, head_h)
-        set_exact_row_height(r_body, body_h)
-
-        for cell_mid in (r_head.cells[2], r_body.cells[2]):
-            set_cell_width_dxa(cell_mid, gap_w)
-            set_cell_border(cell_mid, top=b_none, bottom=b_none, left=b_none, right=b_none)
-
-        for pair_idx, start_col in enumerate([0, 3]):
-            item_idx = i + pair_idx
-            c_h_left = r_head.cells[start_col]
-            c_h_right = r_head.cells[start_col + 1]
-            c_img = r_body.cells[start_col]
-            c_txt = r_body.cells[start_col + 1]
-
-            if item_idx >= len(cards_data):
-                set_cell_width_dxa(c_h_left, img_cell_w)
-                set_cell_width_dxa(c_h_right, txt_cell_w)
-                set_cell_width_dxa(c_img, img_cell_w)
-                set_cell_width_dxa(c_txt, txt_cell_w)
-                for c_empty in (c_h_left, c_h_right, c_img, c_txt):
-                    set_cell_border(c_empty, top=b_none, bottom=b_none, left=b_none, right=b_none)
-                continue
-
-            c_head = c_h_left.merge(c_h_right)
-            set_cell_width_dxa(c_head, card_w)
-            set_cell_width_dxa(c_img, img_cell_w)
-            set_cell_width_dxa(c_txt, txt_cell_w)
-
-            student = cards_data[item_idx]
-            full_name = student["name"]
-            hang_text = (
-                clean_course_label(course_override, default_course)
-                if course_override.strip()
-                else clean_course_label(student["course"], default_course)
-            )
-
-            set_cell_border(c_head, top=b_solid, left=b_solid, right=b_solid, bottom=b_solid)
-            set_cell_fill(c_head, "FFFFFF")
-            set_cell_margins(c_head, top=15, bottom=15, left=35, right=35)
-            c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-
-            p1 = c_head.paragraphs[0]
-            p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p1.paragraph_format.space_before = Pt(0)
-            p1.paragraph_format.space_after = Pt(1 if layout_mode == "teacher" else 0)
-            p1.paragraph_format.line_spacing = 1.05 if layout_mode == "teacher" else 1.0
-            set_paragraph_keep_with_next(p1, keep_next=True, keep_together=True)
-            r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
-            r1.font.name = "Times New Roman"
-            r1.font.size = Pt(header_font_pt)
-            r1.bold = header_bold
-
-            p2 = c_head.add_paragraph()
-            p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p2.paragraph_format.space_before = Pt(0)
-            p2.paragraph_format.space_after = Pt(0)
-            p2.paragraph_format.line_spacing = 1.05 if layout_mode == "teacher" else 1.0
-            set_paragraph_keep_with_next(p2, keep_next=True, keep_together=True)
-            r2 = p2.add_run("NGUYỄN TRÌNH")
-            r2.font.name = "Times New Roman"
-            r2.font.size = Pt(header_font_pt)
-            r2.bold = header_bold
-
-            set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
-            set_cell_fill(c_img, "FFFFFF")
-            set_cell_margins(c_img, **img_pad)
-            c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-
-            p_img = c_img.paragraphs[0]
-            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_img.paragraph_format.space_before = Pt(0)
-            p_img.paragraph_format.space_after = Pt(0)
-            p_img.paragraph_format.line_spacing = 1.0
-            set_paragraph_keep_with_next(p_img, keep_next=False, keep_together=True)
-            if student.get("image_bytes"):
-                p_img.add_run().add_picture(
-                    io.BytesIO(student["image_bytes"]),
-                    width=Cm(pic_w),
-                    height=Cm(pic_h)
-                )
-            else:
-                r_noimg = p_img.add_run("(Chưa có ảnh)")
-                r_noimg.font.size = Pt(9)
-                r_noimg.italic = True
-
-            set_cell_border(c_txt, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
-            set_cell_fill(c_txt, "FFFFFF")
-            set_cell_margins(c_txt, **txt_pad)
-            c_txt.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-
-            p_t1 = c_txt.paragraphs[0]
-            p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_t1.paragraph_format.space_before = Pt(0)
-            p_t1.paragraph_format.space_after = Pt(8 if layout_mode == "teacher" else 6)
-            set_paragraph_keep_with_next(p_t1, keep_next=True, keep_together=True)
-            rt1 = p_t1.add_run(role_title)
-            rt1.font.name = "Times New Roman"
-            rt1.font.size = Pt(role_font_pt)
-            rt1.bold = True
-
-            name_font_pt = 15.0 if len(full_name) <= 17 else (13.0 if len(full_name) <= 22 else 11.5)
-            p_t2 = c_txt.add_paragraph()
-            p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_t2.paragraph_format.space_before = Pt(0)
-            p_t2.paragraph_format.space_after = Pt(8 if layout_mode == "teacher" else 6)
-            set_paragraph_keep_with_next(p_t2, keep_next=True, keep_together=True)
-            rt2 = p_t2.add_run(full_name)
-            rt2.font.name = "Times New Roman"
-            rt2.font.size = Pt(name_font_pt)
-            rt2.bold = True
-            rt2.font.color.rgb = RGBColor(0, 0, 0)
-
-            hang_full = f"{rank_prefix} {hang_text}"
-            hang_font_pt = 12.5 if len(hang_full) <= 23 else 11.0
-            p_t3 = c_txt.add_paragraph()
-            p_t3.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_t3.paragraph_format.space_before = Pt(0)
-            p_t3.paragraph_format.space_after = Pt(0)
-            set_paragraph_keep_with_next(p_t3, keep_next=False, keep_together=True)
-            rt3 = p_t3.add_run(hang_full)
-            rt3.font.name = "Times New Roman"
-            rt3.font.size = Pt(hang_font_pt)
-            rt3.bold = True
-
-        if layout_mode == "teacher" and gap_row_h > 0:
-            r_gap = table.add_row()
-            set_exact_row_height(r_gap, gap_row_h)
-            for col_i, w_val in enumerate([img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w]):
-                set_cell_width_dxa(r_gap.cells[col_i], w_val)
-                set_cell_border(r_gap.cells[col_i], top=b_none, bottom=b_none, left=b_none, right=b_none)
-        else:
-            p_spacer = doc.add_paragraph()
-            p_spacer.paragraph_format.space_before = Pt(0)
-            p_spacer.paragraph_format.space_after = Pt(3)
-            p_spacer.paragraph_format.line_spacing = 1.0
-            r_sp = p_spacer.add_run()
-            r_sp.font.size = Pt(2)
-
-    out = io.BytesIO()
-    doc.save(out)
-    return out.getvalue()
-
-
-def parse_uploaded_images(uploaded_files) -> tuple:
-    exact_map = {}
-    no_accent_map = {}
-    if not uploaded_files:
-        return exact_map, no_accent_map
-
-    for uf in uploaded_files:
-        raw_bytes = uf.getvalue()
-        if uf.name.lower().endswith(".zip"):
-            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
-                for zname in z.namelist():
-                    if zname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and not os.path.basename(zname).startswith("."):
-                        base_name = os.path.basename(zname)
-                        norm = normalize_name(base_name)
-                        zbytes = z.read(zname)
-                        exact_map[norm] = (base_name, zbytes)
-                        no_accent_map[remove_accents(norm)] = (base_name, zbytes)
-        else:
-            norm = normalize_name(uf.name)
-            exact_map[norm] = (uf.name, raw_bytes)
-            no_accent_map[remove_accents(norm)] = (uf.name, raw_bytes)
-    return exact_map, no_accent_map
-
-
-# ==========================================
-# 5. GIAO DIỆN STREAMLIT (2 TAB RIÊNG)
-# ==========================================
-st.title("🪪 TẠO THẺ HỌC VIÊN & GIÁO VIÊN TỰ ĐỘNG")
-st.caption("Trung tâm GDNN và SHLX Nguyễn Trình • Tự cắt viền scan, căn mặt đều & khớp sát khung Word")
-
-with st.sidebar:
-    st.header("⚙️ Cấu hình xử lý ảnh")
-    trim_border = st.checkbox("Tự cắt viền trắng / mép scan", value=True)
-    smart_straight_only = st.checkbox(
-        "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",
-        value=True
-    )
-    auto_trim = st.checkbox("Tự động nắn độ nghiêng theo 2 mắt (tắt = không xoay)", value=True)
-    face_center = st.checkbox("Tự động căn khuôn mặt đều nhau", value=True)
-    face_scale = st.slider(
-        "Độ zoom khuôn mặt (nhỏ hơn = mặt to hơn)",
-        min_value=1.9,
-        max_value=3.1,
-        value=2.45,
-        step=0.05
-    )
-
-s_layout = get_layout_params("student")
-t_layout = get_layout_params("teacher")
-
-tab_hoc_vien, tab_giao_vien = st.tabs(["🎓 Thẻ Học Viên", "🪪 Thẻ Giáo Viên"])
-
-# ------------------------------------------
-# TAB 1: THẺ HỌC VIÊN
-# ------------------------------------------
-with tab_hoc_vien:
-    c_h1, c_h2 = st.columns([4, 1])
-    with c_h1:
-        st.subheader("In thẻ học viên tập lái xe")
-    with c_h2:
-        st.button("🔄 Làm mới tab Học viên", on_click=reset_student_tab, use_container_width=True)
-
-    col_s_cfg1, col_s_cfg2 = st.columns(2)
-    with col_s_cfg1:
-        student_course_override = st.text_input(
-            "Tên Hạng / Khóa in trên thẻ học viên (Để trống = tự lấy từ Excel)",
-            value="",
-            placeholder="Ví dụ: CE-16 hoặc B01-K19",
-            key="student_course_override"
-        )
-    with col_s_cfg2:
-        student_only_matched = st.checkbox("Chỉ xuất học viên đã có ảnh", value=False, key="student_only_matched")
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("**1️⃣ Tải danh sách Excel học viên**")
-        excel_file = st.file_uploader(
-            "Chọn file Excel (.xlsx, .xls)",
-            type=["xlsx", "xls"],
-            key=f"student_excel_{st.session_state['student_uploader_key']}"
-        )
-        selected_sheet = None
-        df_students = pd.DataFrame()
-        if excel_file:
-            excel_bytes = excel_file.getvalue()
-            xls = pd.ExcelFile(io.BytesIO(excel_bytes))
-            default_idx = 0
-            for idx, s in enumerate(xls.sheet_names):
-                if s.lower() in ["danh_sach", "phan_cong_gv"]:
-                    default_idx = idx
-                    break
-            selected_sheet = st.selectbox("Chọn Sheet danh sách:", xls.sheet_names, index=default_idx, key="student_sheet")
-            df_students = load_person_excel(excel_bytes, selected_sheet, default_course="CE-16")
-            st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
-
-    with col2:
-        st.markdown("**2️⃣ Tải thư mục ảnh học viên**")
-        student_uploads = st.file_uploader(
-            "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP",
-            type=["jpg", "jpeg", "png", "webp", "zip"],
-            accept_multiple_files=True,
-            key=f"student_imgs_{st.session_state['student_uploader_key']}"
-        )
-
-    s_exact, s_no_accent = parse_uploaded_images(student_uploads)
-    if student_uploads:
-        st.info(f"📸 Đã nạp **{len(s_exact)}** ảnh học viên.")
-
-    if not df_students.empty:
-        st.divider()
-        student_cards = []
-        matched_count = 0
-
-        for _, row in df_students.iterrows():
-            st_name = row["Họ và tên"]
-            st_course = row["Hạng_Khóa"]
-            norm_st = normalize_name(st_name)
-            matched_entry = s_exact.get(norm_st) or s_no_accent.get(remove_accents(norm_st))
-
-            if matched_entry:
-                matched_count += 1
-                raw_filename, raw_bytes = matched_entry
-                cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes,
-                    s_layout["target_w_px"],
-                    s_layout["target_h_px"],
-                    auto_trim,
-                    face_center,
-                    smart_straight_only,
-                    trim_border,
-                    face_scale,
-                )
-                student_cards.append({
-                    "name": st_name,
-                    "course": st_course,
-                    "file": raw_filename,
-                    "image_bytes": cropped_bytes,
-                    "mode": mode_label,
-                    "status": "✅ Đã ghép"
-                })
-            elif not student_only_matched:
-                student_cards.append({
-                    "name": st_name,
-                    "course": st_course,
-                    "file": "—",
-                    "image_bytes": None,
-                    "mode": "—",
-                    "status": "⚠️ Thiếu ảnh"
-                })
-
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Tổng học viên", len(df_students))
-        m2.metric("Đã ghép ảnh", matched_count)
-        m3.metric("Thiếu ảnh", len(df_students) - matched_count)
-
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "STT": idx + 1,
-                    "Họ và tên": c["name"],
-                    "Hạng/Khóa": clean_course_label(student_course_override, "CE-16") if student_course_override.strip() else clean_course_label(c["course"], "CE-16"),
-                    "File ảnh": c["file"],
-                    "Xử lý ảnh": c["mode"],
-                    "Trạng thái": c["status"]
-                }
-                for idx, c in enumerate(student_cards)
-            ]),
-            use_container_width=True,
-            height=220
-        )
-
-        preview_s = [c for c in student_cards if c.get("image_bytes")][:6]
-        if preview_s:
-            cols = st.columns(len(preview_s))
-            for col, item in zip(cols, preview_s):
-                with col:
-                    st.image(item["image_bytes"], caption=f"{item['name']} ({item['mode']})", use_container_width=True)
-
-        if student_cards:
-            out_name = f"THE_HOC_VIEN_{(student_course_override or selected_sheet or 'DS').replace(' ', '_')}.docx"
-            if st.button("🛠️ TẠO FILE WORD THẺ HỌC VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_student_docx"):
-                with st.spinner("Đang dựng file Word học viên..."):
-                    st.session_state["student_docx_bytes"] = build_cards_docx(
-                        student_cards,
-                        course_override=student_course_override,
-                        role_title="HỌC VIÊN TẬP LÁI XE",
-                        rank_prefix="TẬP LÁI XE HẠNG:",
-                        default_course="CE-16",
-                        layout_mode="student"
-                    )
-                    st.session_state["student_docx_name"] = out_name
-
-            if st.session_state.get("student_docx_bytes"):
-                st.download_button(
-                    label="📥 TẢI FILE WORD THẺ HỌC VIÊN (.DOCX)",
-                    data=st.session_state["student_docx_bytes"],
-                    file_name=st.session_state.get("student_docx_name", out_name),
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    use_container_width=True,
-                    key="dl_student_docx"
-                )
-
-# ------------------------------------------
-# TAB 2: THẺ GIÁO VIÊN (KÍCH THƯỚC THEO APP 86)
-# ------------------------------------------
-with tab_giao_vien:
-    c_t1, c_t2 = st.columns([4, 1])
-    with c_t1:
-        st.subheader("In phù hiệu / thẻ giáo viên dạy lái xe")
-        st.caption("Khung & lề chuẩn • Chỉnh hạng dạy riêng cho từng giáo viên ngay trên bảng")
-    with c_t2:
-        st.button("🔄 Làm mới tab Giáo viên", on_click=reset_teacher_tab, use_container_width=True)
-
-    col_g_cfg1, col_g_cfg2 = st.columns(2)
-    with col_g_cfg1:
-        teacher_rank_prefix = st.text_input(
-            "Dòng hạng trên thẻ",
-            value="DẠY LÁI XE HẠNG:",
-            key="teacher_rank_prefix"
-        )
-    with col_g_cfg2:
-        teacher_only_matched = st.checkbox("Chỉ xuất giáo viên đã có ảnh", value=False, key="teacher_only_matched")
-
-    source_mode = st.radio(
-        "Nguồn danh sách giáo viên:",
-        ["File .docx mẫu phù hiệu giáo viên", "File Excel (.xlsx, .xls)", "Nhập / sửa tay nhanh"],
-        horizontal=True,
-        key="teacher_source_mode"
-    )
-
-    teacher_template_items = []
-    df_teachers = pd.DataFrame()
-    teacher_uploads = None
-
-    if source_mode == "File .docx mẫu phù hiệu giáo viên":
-        c_d1, c_d2 = st.columns(2)
-        with c_d1:
-            teacher_docx_file = st.file_uploader(
-                "Tải file .docx phù hiệu giáo viên",
-                type=["docx"],
-                key=f"teacher_docx_{st.session_state['teacher_uploader_key']}"
-            )
-        with c_d2:
-            teacher_uploads = st.file_uploader(
-                "Tùy chọn: tải thêm ảnh/ZIP để thay thế hoặc bổ sung ảnh khớp tên",
-                type=["jpg", "jpeg", "png", "webp", "zip"],
-                accept_multiple_files=True,
-                key=f"teacher_imgs_docx_{st.session_state['teacher_uploader_key']}"
-            )
-        if teacher_docx_file:
-            teacher_template_items = parse_teacher_docx_template(teacher_docx_file.getvalue())
-            st.success(f"Đã trích **{len(teacher_template_items)}** giáo viên từ file `.docx` mẫu.")
-
-    elif source_mode == "File Excel (.xlsx, .xls)":
-        c_e1, c_e2 = st.columns(2)
-        with c_e1:
-            teacher_excel = st.file_uploader(
-                "Chọn file Excel danh sách giáo viên",
-                type=["xlsx", "xls"],
-                key=f"teacher_excel_{st.session_state['teacher_uploader_key']}"
-            )
-            if teacher_excel:
-                t_bytes = teacher_excel.getvalue()
-                t_xls = pd.ExcelFile(io.BytesIO(t_bytes))
-                t_sheet = st.selectbox("Chọn Sheet giáo viên:", t_xls.sheet_names, key="teacher_sheet")
-                df_teachers = load_person_excel(t_bytes, t_sheet, default_course="B2")
-                st.success(f"Đã đọc **{len(df_teachers)}** giáo viên từ sheet `{t_sheet}`.")
-        with c_e2:
-            teacher_uploads = st.file_uploader(
-                "Tải ảnh giáo viên (JPG, PNG, WEBP hoặc ZIP)",
-                type=["jpg", "jpeg", "png", "webp", "zip"],
-                accept_multiple_files=True,
-                key=f"teacher_imgs_excel_{st.session_state['teacher_uploader_key']}"
-            )
-
-    else:
-        c_m1, c_m2 = st.columns([2, 1])
-        with c_m1:
-            default_rows = pd.DataFrame([
-                {"Họ và tên": "MAI DUY NHÂN", "Hạng_Khóa": "C1"},
-                {"Họ và tên": "TRẦN ANH TÚ", "Hạng_Khóa": "D2"},
-                {"Họ và tên": "PHAN TẤN VĂN", "Hạng_Khóa": "D"},
-                {"Họ và tên": "NGUYỄN CHÁNH TRỰC", "Hạng_Khóa": "C1"},
-            ])
-            edited_teachers = st.data_editor(
-                default_rows,
-                num_rows="dynamic",
-                use_container_width=True,
-                column_config={
-                    "Họ và tên": st.column_config.TextColumn("Họ và tên"),
-                    "Hạng_Khóa": st.column_config.SelectboxColumn(
-                        "Hạng dạy",
-                        options=RANK_OPTIONS,
-                        required=True
-                    )
-                },
-                key=f"teacher_editor_{st.session_state['teacher_uploader_key']}"
-            )
-            if edited_teachers is not None and not edited_teachers.empty:
-                df_teachers = edited_teachers.copy()
-                df_teachers["Họ và tên"] = df_teachers["Họ và tên"].fillna("").astype(str).str.strip().str.upper()
-                df_teachers = df_teachers[df_teachers["Họ và tên"] != ""].reset_index(drop=True)
-                df_teachers["Hạng_Khóa"] = df_teachers["Hạng_Khóa"].fillna("B2").astype(str).apply(
-                    lambda v: clean_course_label(v, "B2")
-                )
-        with c_m2:
-            teacher_uploads = st.file_uploader(
-                "Tải ảnh giáo viên (JPG, PNG, WEBP hoặc ZIP)",
-                type=["jpg", "jpeg", "png", "webp", "zip"],
-                accept_multiple_files=True,
-                key=f"teacher_imgs_manual_{st.session_state['teacher_uploader_key']}"
-            )
-
-    g_exact, g_no_accent = parse_uploaded_images(teacher_uploads)
-    if teacher_uploads:
-        st.info(f"📸 Đã nạp **{len(g_exact)}** ảnh giáo viên bổ sung.")
-
-    teacher_cards = []
-    matched_g = 0
-
-    if teacher_template_items:
-        for item in teacher_template_items:
-            g_name = item["name"]
-            g_course = item["course"]
-            norm_g = normalize_name(g_name)
-            override_img = g_exact.get(norm_g) or g_no_accent.get(remove_accents(norm_g))
-
-            raw_bytes = override_img[1] if override_img else item.get("image_bytes")
-            raw_file = override_img[0] if override_img else item.get("file", "—")
-
-            if raw_bytes:
-                matched_g += 1
-                cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes,
-                    t_layout["target_w_px"],
-                    t_layout["target_h_px"],
-                    auto_trim,
-                    face_center,
-                    smart_straight_only,
-                    trim_border,
-                    face_scale,
-                )
-                teacher_cards.append({
-                    "name": g_name,
-                    "course": g_course,
-                    "file": raw_file,
-                    "image_bytes": cropped_bytes,
-                    "mode": mode_label,
-                    "status": "✅ Đã ghép"
-                })
-            elif not teacher_only_matched:
-                teacher_cards.append({
-                    "name": g_name,
-                    "course": g_course,
-                    "file": "—",
-                    "image_bytes": None,
-                    "mode": "—",
-                    "status": "⚠️ Thiếu ảnh"
-                })
-
-    elif not df_teachers.empty:
-        for _, row in df_teachers.iterrows():
-            g_name = row["Họ và tên"]
-            g_course = row["Hạng_Khóa"]
-            norm_g = normalize_name(g_name)
-            matched_entry = g_exact.get(norm_g) or g_no_accent.get(remove_accents(norm_g))
-
-            if matched_entry:
-                matched_g += 1
-                raw_filename, raw_bytes = matched_entry
-                cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes,
-                    t_layout["target_w_px"],
-                    t_layout["target_h_px"],
-                    auto_trim,
-                    face_center,
-                    smart_straight_only,
-                    trim_border,
-                    face_scale,
-                )
-                teacher_cards.append({
-                    "name": g_name,
-                    "course": g_course,
-                    "file": raw_filename,
-                    "image_bytes": cropped_bytes,
-                    "mode": mode_label,
-                    "status": "✅ Đã ghép"
-                })
-            elif not teacher_only_matched:
-                teacher_cards.append({
-                    "name": g_name,
-                    "course": g_course,
-                    "file": "—",
-                    "image_bytes": None,
-                    "mode": "—",
-                    "status": "⚠️ Thiếu ảnh"
-                })
-
-    if teacher_cards:
-        st.divider()
-        tg1, tg2, tg3 = st.columns(3)
-        tg1.metric("Tổng giáo viên", len(teacher_cards))
-        tg2.metric("Đã ghép ảnh", matched_g)
-        tg3.metric("Thiếu ảnh", len(teacher_cards) - matched_g)
-
-        st.caption("💡 Bấm trực tiếp vào ô **Hạng dạy** của từng giáo viên để chọn đúng hạng trước khi xuất file Word:")
-
-        rank_df = pd.DataFrame([
-            {
-                "STT": idx + 1,
-                "Họ và tên": c["name"],
-                "Hạng dạy": clean_course_label(c["course"], "B2"),
-                "Nguồn ảnh": c["file"],
-                "Xử lý ảnh": c["mode"],
-                "Trạng thái": c["status"]
-            }
-            for idx, c in enumerate(teacher_cards)
-        ])
-
-        edited_rank_df = st.data_editor(
-            rank_df,
-            use_container_width=True,
-            hide_index=True,
-            disabled=["STT", "Họ và tên", "Nguồn ảnh", "Xử lý ảnh", "Trạng thái"],
-            column_config={
-                "Hạng dạy": st.column_config.SelectboxColumn(
-                    "Hạng dạy",
-                    options=RANK_OPTIONS,
-                    required=True
-                )
-            },
-            key=f"teacher_rank_table_{st.session_state['teacher_uploader_key']}"
-        )
-
-        for idx in range(len(teacher_cards)):
-            teacher_cards[idx]["course"] = clean_course_label(
-                edited_rank_df.iloc[idx]["Hạng dạy"], "B2"
-            )
-
-        preview_g = [c for c in teacher_cards if c.get("image_bytes")][:6]
-        if preview_g:
-            cols = st.columns(len(preview_g))
-            for col, item in zip(cols, preview_g):
-                with col:
-                    st.image(
-                        item["image_bytes"],
-                        caption=f"{item['name']} • Hạng {item['course']}",
-                        use_container_width=True
-                    )
-
-        g_out_name = "PHU_HIEU_GIAO_VIEN_TONG_HOP.docx"
-        if st.button("🛠️ TẠO FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_teacher_docx"):
-            with st.spinner("Đang dựng file Word phù hiệu giáo viên..."):
-                st.session_state["teacher_docx_bytes"] = build_cards_docx(
-                    teacher_cards,
-                    course_override="",
-                    role_title="GIÁO VIÊN DẠY LÁI XE",
-                    rank_prefix=teacher_rank_prefix.strip() or "DẠY LÁI XE HẠNG:",
-                    default_course="B2",
-                    layout_mode="teacher"
-                )
-                st.session_state["teacher_docx_name"] = g_out_name
-
-        if st.session_state.get("teacher_docx_bytes"):
-            st.download_button(
-                label="📥 TẢI FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)",
-                data=st.session_state["teacher_docx_bytes"],
-                file_name=st.session_state.get("teacher_docx_name", g_out_name),
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True,
-                key="dl_teacher_docx"
-            )

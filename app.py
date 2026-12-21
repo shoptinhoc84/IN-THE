@@ -74,7 +74,7 @@ def clean_course_label(raw_val: str, default_val: str = "CE-16") -> str:
 
 
 # ==========================================
-# 2. TỰ ĐỘNG NHẬN DIỆN ĐỘ NGHIÊNG THEO 2 MẮT (CHỐNG XOAY NHẦM)
+# 2. TỰ ĐỘNG CẮT VIỀN SCAN, NẮN NGHIÊNG THEO 2 MẮT & CĂN MẶT ĐỒNG ĐỀU
 # ==========================================
 def _load_haar_cascade(filename: str):
     data_obj = getattr(cv2, "data", None)
@@ -114,6 +114,38 @@ def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     h, w = img.shape[:2]
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
+
+
+def trim_scan_border(img: np.ndarray, border_thresh: int = 242, max_trim_ratio: float = 0.14) -> np.ndarray:
+    """Cắt bớt viền trắng/mép scan xung quanh ảnh thẻ (giữ tối đa max_trim_ratio mỗi cạnh)."""
+    h, w = img.shape[:2]
+    if h < 50 or w < 50:
+        return img
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    non_white = blur < border_thresh
+
+    max_t = int(min(h, w) * max_trim_ratio)
+    top = 0
+    while top < max_t and np.mean(non_white[top, :]) < 0.04:
+        top += 1
+
+    bottom = h
+    while (h - bottom) < max_t and np.mean(non_white[bottom - 1, :]) < 0.04:
+        bottom -= 1
+
+    left = 0
+    while left < max_t and np.mean(non_white[:, left]) < 0.04:
+        left += 1
+
+    right = w
+    while (w - right) < max_t and np.mean(non_white[:, right - 1]) < 0.04:
+        right -= 1
+
+    if (right - left) > int(w * 0.7) and (bottom - top) > int(h * 0.7):
+        return img[top:bottom, left:right]
+    return img
 
 
 def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
@@ -170,11 +202,15 @@ def crop_to_target_ratio(
     target_w_px: int,
     target_h_px: int,
     face_cascade,
-    face_center: bool
+    face_center: bool,
+    trim_border: bool = True,
+    face_scale: float = 2.45
 ) -> np.ndarray:
+    if trim_border:
+        img = trim_scan_border(img)
+
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
-    cropped = None
 
     if face_center and face_cascade is not None:
         f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -184,37 +220,37 @@ def crop_to_target_ratio(
         if len(faces) > 0:
             fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
             face_cx = fx + fw / 2.0
-            face_cy = fy + fh * 0.45
+            face_cy = fy + fh * 0.46
 
-            ideal_h = int(fh * 2.38)
-            ideal_w = int(ideal_h * target_ratio)
+            crop_h = max(1, int(round(fh * face_scale)))
+            crop_w = max(1, int(round(crop_h * target_ratio)))
 
-            if ideal_w > cw or ideal_h > ch:
-                if cw / float(ch) > target_ratio:
-                    crop_h = ch
-                    crop_w = int(crop_h * target_ratio)
-                else:
-                    crop_w = cw
-                    crop_h = int(crop_w / target_ratio)
-            else:
-                crop_w = ideal_w
-                crop_h = ideal_h
+            x1 = int(round(face_cx - crop_w / 2.0))
+            y1 = int(round(face_cy - crop_h * 0.40))
+            x2 = x1 + crop_w
+            y2 = y1 + crop_h
 
-            x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
-            y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
-            cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
+            # Tạo nền trắng để pad khi ảnh thiếu biên, giữ mặt luôn đều và không bị méo tỷ lệ
+            canvas = np.full((crop_h, crop_w, 3), 255, dtype=np.uint8)
+            sx1, sy1 = max(0, x1), max(0, y1)
+            sx2, sy2 = min(cw, x2), min(ch, y2)
+            if sx2 > sx1 and sy2 > sy1:
+                dx1 = sx1 - x1
+                dy1 = sy1 - y1
+                canvas[dy1:dy1 + (sy2 - sy1), dx1:dx1 + (sx2 - sx1)] = img[sy1:sy2, sx1:sx2]
+            return cv2.resize(canvas, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
 
-    if cropped is None:
-        if cw / float(ch) > target_ratio:
-            crop_h = ch
-            crop_w = int(crop_h * target_ratio)
-            x1 = (cw - crop_w) // 2
-            cropped = img[:, x1:x1 + crop_w]
-        else:
-            crop_w = cw
-            crop_h = int(crop_w / target_ratio)
-            y1 = (ch - crop_h) // 2
-            cropped = img[y1:y1 + crop_h, :]
+    # Fallback: căn giữa theo đúng target_ratio
+    if cw / float(ch) > target_ratio:
+        crop_h = ch
+        crop_w = int(crop_h * target_ratio)
+        x1 = (cw - crop_w) // 2
+        cropped = img[:, x1:x1 + crop_w]
+    else:
+        crop_w = cw
+        crop_h = int(crop_w / target_ratio)
+        y1 = (ch - crop_h) // 2
+        cropped = img[y1:y1 + crop_h, :]
 
     return cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
 
@@ -222,10 +258,12 @@ def crop_to_target_ratio(
 def auto_straighten_and_crop(
     pil_img: Image.Image,
     target_w_px=584,
-    target_h_px=932,
+    target_h_px=1076,
     auto_trim_scan=True,
     face_center=True,
-    smart_straight_only=True
+    smart_straight_only=True,
+    trim_border=True,
+    face_scale=2.45
 ):
     work_img = pil_img.convert("RGB")
     if max(work_img.size) > MAX_IMAGE_SIDE:
@@ -239,11 +277,27 @@ def auto_straighten_and_crop(
     tilt_angle = eye_angle if eye_angle is not None else 0.0
 
     if not auto_trim_scan or (smart_straight_only and abs(tilt_angle) < 2.2):
-        resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=False)
-        return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ nguyên (đã ngay)"
+        resized = crop_to_target_ratio(
+            img,
+            target_w_px,
+            target_h_px,
+            face_cascade,
+            face_center=face_center,
+            trim_border=trim_border,
+            face_scale=face_scale
+        )
+        return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ góc (đã căn mặt)"
 
     img = rotate_image_white_bg(img, tilt_angle)
-    resized = crop_to_target_ratio(img, target_w_px, target_h_px, face_cascade, face_center=face_center)
+    resized = crop_to_target_ratio(
+        img,
+        target_w_px,
+        target_h_px,
+        face_cascade,
+        face_center=face_center,
+        trim_border=trim_border,
+        face_scale=face_scale
+    )
     return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), f"Đã nắn {tilt_angle:+.1f}°"
 
 
@@ -254,7 +308,9 @@ def cached_crop_image(
     target_h_px: int,
     auto_trim_scan: bool,
     face_center: bool,
-    smart_straight_only: bool
+    smart_straight_only: bool,
+    trim_border: bool,
+    face_scale: float
 ):
     pil = Image.open(io.BytesIO(img_bytes))
     out_pil, mode_label = auto_straighten_and_crop(
@@ -264,6 +320,8 @@ def cached_crop_image(
         auto_trim_scan=auto_trim_scan,
         face_center=face_center,
         smart_straight_only=smart_straight_only,
+        trim_border=trim_border,
+        face_scale=face_scale,
     )
     buf = io.BytesIO()
     out_pil.save(buf, format="JPEG", quality=92)
@@ -373,7 +431,7 @@ def parse_teacher_docx_template(docx_bytes: bytes) -> list:
 
 
 # ==========================================
-# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG
+# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & KHỚP TỶ LỆ ẢNH
 # ==========================================
 def cm_to_dxa(cm_val: float) -> int:
     return int(round(cm_val * 566.929))
@@ -489,6 +547,52 @@ def set_paragraph_keep_with_next(paragraph, keep_next=True, keep_together=True):
         pPr.append(OxmlElement("w:keepLines"))
 
 
+def get_layout_params(layout_mode: str = "student"):
+    if layout_mode == "teacher":
+        return dict(
+            top_margin=0.75,
+            bottom_margin=0.75,
+            left_margin=0.80,
+            right_margin=0.80,
+            img_cell_w=3.04,
+            txt_cell_w=6.56,
+            gap_w=0.80,
+            head_h=1.15,
+            body_h=4.60,
+            pic_w=2.92,
+            pic_h=4.48,
+            gap_row_h=0.28,
+            header_font_pt=10.5,
+            header_bold=True,
+            role_font_pt=13.5,
+            txt_pad=dict(top=40, bottom=40, left=50, right=50),
+            img_pad=dict(top=10, bottom=10, left=10, right=10),
+            target_w_px=584,
+            target_h_px=896,
+        )
+    return dict(
+        top_margin=0.50,
+        bottom_margin=0.50,
+        left_margin=0.30,
+        right_margin=0.30,
+        img_cell_w=3.20,
+        txt_cell_w=6.40,
+        gap_w=0.40,
+        head_h=1.05,
+        body_h=4.85,
+        pic_w=3.08,
+        pic_h=4.73,
+        gap_row_h=0.0,
+        header_font_pt=10.0,
+        header_bold=False,
+        role_font_pt=13.0,
+        txt_pad=dict(top=30, bottom=30, left=45, right=45),
+        img_pad=dict(top=10, bottom=10, left=10, right=10),
+        target_w_px=584,
+        target_h_px=897,
+    )
+
+
 def build_cards_docx(
     cards_data: list,
     course_override: str = "",
@@ -502,43 +606,25 @@ def build_cards_docx(
     sec.page_width = Cm(21.0)
     sec.page_height = Cm(29.7)
 
-    # Kích thước theo app (86)_2.py cho tab giáo viên, giữ nguyên cho tab học viên
-    if layout_mode == "teacher":
-        sec.top_margin = Cm(0.75)
-        sec.bottom_margin = Cm(0.75)
-        sec.left_margin = Cm(0.80)
-        sec.right_margin = Cm(0.80)
-        img_cell_w = 3.04
-        txt_cell_w = 6.56  # Tổng chiều ngang khung thẻ = 96 mm
-        gap_w = 0.80
-        head_h = 1.15
-        body_h = 4.60
-        pic_w = 2.42  # Giảm tổng cộng 5 mm so với kích thước ban đầu, giữ nguyên chiều cao
-        pic_h = 4.46
-        gap_row_h = 0.28
-        header_font_pt = 10.5
-        header_bold = True
-        role_font_pt = 13.5
-        txt_pad = dict(top=40, bottom=40, left=50, right=50)
-        img_pad = dict(top=25, bottom=25, left=25, right=25)
-    else:
-        sec.top_margin = Cm(0.50)
-        sec.bottom_margin = Cm(0.50)
-        sec.left_margin = Cm(0.30)
-        sec.right_margin = Cm(0.30)
-        img_cell_w = 3.20
-        txt_cell_w = 6.40  # Tổng chiều ngang khung thẻ = 96 mm
-        gap_w = 0.40
-        head_h = 1.05
-        body_h = 4.85
-        pic_w = 2.56  # Giảm tổng cộng 5 mm so với kích thước ban đầu, giữ nguyên chiều cao
-        pic_h = 4.72
-        gap_row_h = 0.0
-        header_font_pt = 10.0
-        header_bold = False
-        role_font_pt = 13.0
-        txt_pad = dict(top=30, bottom=30, left=45, right=45)
-        img_pad = dict(top=20, bottom=20, left=20, right=20)
+    p = get_layout_params(layout_mode)
+    sec.top_margin = Cm(p["top_margin"])
+    sec.bottom_margin = Cm(p["bottom_margin"])
+    sec.left_margin = Cm(p["left_margin"])
+    sec.right_margin = Cm(p["right_margin"])
+
+    img_cell_w = p["img_cell_w"]
+    txt_cell_w = p["txt_cell_w"]
+    gap_w = p["gap_w"]
+    head_h = p["head_h"]
+    body_h = p["body_h"]
+    pic_w = p["pic_w"]
+    pic_h = p["pic_h"]
+    gap_row_h = p["gap_row_h"]
+    header_font_pt = p["header_font_pt"]
+    header_bold = p["header_bold"]
+    role_font_pt = p["role_font_pt"]
+    txt_pad = p["txt_pad"]
+    img_pad = p["img_pad"]
 
     card_w = img_cell_w + txt_cell_w
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
@@ -729,16 +815,27 @@ def parse_uploaded_images(uploaded_files) -> tuple:
 # 5. GIAO DIỆN STREAMLIT (2 TAB RIÊNG)
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN & GIÁO VIÊN TỰ ĐỘNG")
-st.caption("Trung tâm GDNN và SHLX Nguyễn Trình • Tab riêng cho Học Viên và Giáo Viên")
+st.caption("Trung tâm GDNN và SHLX Nguyễn Trình • Tự cắt viền scan, căn mặt đều & khớp sát khung Word")
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý ảnh")
+    trim_border = st.checkbox("Tự cắt viền trắng / mép scan", value=True)
     smart_straight_only = st.checkbox(
         "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",
         value=True
     )
     auto_trim = st.checkbox("Tự động nắn độ nghiêng theo 2 mắt (tắt = không xoay)", value=True)
-    face_center = st.checkbox("Tự động căn khuôn mặt khi nắn ảnh", value=True)
+    face_center = st.checkbox("Tự động căn khuôn mặt đều nhau", value=True)
+    face_scale = st.slider(
+        "Độ zoom khuôn mặt (nhỏ hơn = mặt to hơn)",
+        min_value=1.9,
+        max_value=3.1,
+        value=2.45,
+        step=0.05
+    )
+
+s_layout = get_layout_params("student")
+t_layout = get_layout_params("teacher")
 
 tab_hoc_vien, tab_giao_vien = st.tabs(["🎓 Thẻ Học Viên", "🪪 Thẻ Giáo Viên"])
 
@@ -813,7 +910,14 @@ with tab_hoc_vien:
                 matched_count += 1
                 raw_filename, raw_bytes = matched_entry
                 cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes, 584, 932, auto_trim, face_center, smart_straight_only
+                    raw_bytes,
+                    s_layout["target_w_px"],
+                    s_layout["target_h_px"],
+                    auto_trim,
+                    face_center,
+                    smart_straight_only,
+                    trim_border,
+                    face_scale,
                 )
                 student_cards.append({
                     "name": st_name,
@@ -892,7 +996,7 @@ with tab_giao_vien:
     c_t1, c_t2 = st.columns([4, 1])
     with c_t1:
         st.subheader("In phù hiệu / thẻ giáo viên dạy lái xe")
-        st.caption("Khung & lề chuẩn theo app (86)_2.py • Chỉnh hạng dạy riêng cho từng giáo viên ngay trên bảng")
+        st.caption("Khung & lề chuẩn • Chỉnh hạng dạy riêng cho từng giáo viên ngay trên bảng")
     with c_t2:
         st.button("🔄 Làm mới tab Giáo viên", on_click=reset_teacher_tab, use_container_width=True)
 
@@ -1016,7 +1120,14 @@ with tab_giao_vien:
             if raw_bytes:
                 matched_g += 1
                 cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes, 584, 892, auto_trim, face_center, smart_straight_only
+                    raw_bytes,
+                    t_layout["target_w_px"],
+                    t_layout["target_h_px"],
+                    auto_trim,
+                    face_center,
+                    smart_straight_only,
+                    trim_border,
+                    face_scale,
                 )
                 teacher_cards.append({
                     "name": g_name,
@@ -1047,7 +1158,14 @@ with tab_giao_vien:
                 matched_g += 1
                 raw_filename, raw_bytes = matched_entry
                 cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes, 584, 892, auto_trim, face_center, smart_straight_only
+                    raw_bytes,
+                    t_layout["target_w_px"],
+                    t_layout["target_h_px"],
+                    auto_trim,
+                    face_center,
+                    smart_straight_only,
+                    trim_border,
+                    face_scale,
                 )
                 teacher_cards.append({
                     "name": g_name,

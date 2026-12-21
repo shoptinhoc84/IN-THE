@@ -74,7 +74,7 @@ def clean_course_label(raw_val: str, default_val: str = "CE-16") -> str:
 
 
 # ==========================================
-# 2. TỰ ĐỘNG CẮT VIỀN SCAN, NẮN NGHIÊNG THEO 2 MẮT & CĂN MẶT ĐỒNG ĐỀU
+# 2. TỰ ĐỘNG CẮT VIỀN SCAN (CODE CŨ) & CROP CHUẨN KHUNG ẢNH THẺ
 # ==========================================
 def _load_haar_cascade(filename: str):
     data_obj = getattr(cv2, "data", None)
@@ -91,179 +91,93 @@ def _load_haar_cascade(filename: str):
                 return cascade
     return None
 
-
 def load_face_cascade():
     return _load_haar_cascade("haarcascade_frontalface_default.xml")
 
-
 def load_eye_cascade():
     return _load_haar_cascade("haarcascade_eye.xml")
-
 
 @st.cache_resource(show_spinner=False)
 def get_cached_face_cascade():
     return load_face_cascade()
 
-
 @st.cache_resource(show_spinner=False)
 def get_cached_eye_cascade():
     return load_eye_cascade()
-
 
 def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
     h, w = img.shape[:2]
     M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
 
-
-def trim_scan_border(img: np.ndarray, border_thresh: int = 242, max_trim_ratio: float = 0.14) -> np.ndarray:
-    """Cắt bớt viền trắng/mép scan xung quanh ảnh thẻ (giữ tối đa max_trim_ratio mỗi cạnh)."""
+def detect_inner_photo_rect(img: np.ndarray):
     h, w = img.shape[:2]
-    if h < 50 or w < 50:
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    edges = cv2.Canny(blur, 30, 100)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best_rect = None
+    best_area = 0
+    for c in contours:
+        x, y, bw, bh = cv2.boundingRect(c)
+        area = bw * bh
+        ratio = area / float(max(w * h, 1))
+        aspect = bw / float(max(bh, 1))
+        if 0.25 < ratio < 0.92 and 0.50 < aspect < 0.95 and area > best_area:
+            best_area = area
+            best_rect = (c, (x, y, bw, bh))
+    return best_rect
+
+def trim_white_margins_strict(img: np.ndarray, border_thresh: int = 238, max_trim_ratio: float = 0.22) -> np.ndarray:
+    """Cắt sát viền giấy trắng / chữ 'Kính...' dính ở mép ngoài sau khi tách khung ảnh."""
+    h, w = img.shape[:2]
+    if h < 80 or w < 60:
         return img
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    non_white = blur < border_thresh
+    max_t_h = int(h * max_trim_ratio)
+    max_t_w = int(w * max_trim_ratio)
 
-    max_t = int(min(h, w) * max_trim_ratio)
     top = 0
-    while top < max_t and np.mean(non_white[top, :]) < 0.04:
+    while top < max_t_h and float(np.mean(gray[top, :])) > border_thresh:
         top += 1
 
     bottom = h
-    while (h - bottom) < max_t and np.mean(non_white[bottom - 1, :]) < 0.04:
+    while (h - bottom) < max_t_h and float(np.mean(gray[bottom - 1, :])) > border_thresh:
         bottom -= 1
 
     left = 0
-    while left < max_t and np.mean(non_white[:, left]) < 0.04:
+    while left < max_t_w and float(np.mean(gray[:, left])) > border_thresh:
         left += 1
 
     right = w
-    while (w - right) < max_t and np.mean(non_white[:, right - 1]) < 0.04:
+    while (w - right) < max_t_w and float(np.mean(gray[:, right - 1])) > border_thresh:
         right -= 1
 
-    if (right - left) > int(w * 0.7) and (bottom - top) > int(h * 0.7):
+    bottom_search_start = int(h * 0.82)
+    for y in range(bottom_search_start, h):
+        row_dark = float(np.mean(gray[y, :] < 120))
+        if row_dark > 0.08:
+            if y > int(h * 0.86) and float(np.mean(gray[y - 6:y - 2, :])) > 225:
+                bottom = min(bottom, y - 2)
+                break
+
+    if (right - left) > int(w * 0.65) and (bottom - top) > int(h * 0.65):
         return img[top:bottom, left:right]
     return img
-
-
-def estimate_eye_tilt_angle(img: np.ndarray, face_cascade):
-    """Chỉ trả về góc nghiêng khi bắt được 2 mắt rõ ràng và hợp lý; ngược lại trả None."""
-    if face_cascade is None:
-        return None
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape[:2]
-    faces = face_cascade.detectMultiScale(
-        gray, scaleFactor=1.1, minNeighbors=6, minSize=(int(w * 0.18), int(h * 0.18))
-    )
-    if len(faces) == 0:
-        return None
-
-    fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-    eye_cascade = get_cached_eye_cascade()
-    if eye_cascade is None:
-        return None
-
-    y_start = fy + int(fh * 0.18)
-    y_end = fy + int(fh * 0.55)
-    upper_face = gray[y_start:y_end, fx:fx + fw]
-    if upper_face.size == 0:
-        return None
-
-    eyes = eye_cascade.detectMultiScale(
-        upper_face, scaleFactor=1.1, minNeighbors=5, minSize=(int(fw * 0.12), int(fh * 0.07))
-    )
-    if len(eyes) < 2:
-        return None
-
-    eyes = sorted(eyes, key=lambda e: e[2] * e[3], reverse=True)
-    e1, e2 = eyes[0], eyes[1]
-    area_ratio = min(e1[2] * e1[3], e2[2] * e2[3]) / float(max(e1[2] * e1[3], e2[2] * e2[3], 1))
-    if area_ratio < 0.35:
-        return None
-
-    left_eye, right_eye = (e1, e2) if e1[0] < e2[0] else (e2, e1)
-    c1 = (fx + left_eye[0] + left_eye[2] / 2.0, y_start + left_eye[1] + left_eye[3] / 2.0)
-    c2 = (fx + right_eye[0] + right_eye[2] / 2.0, y_start + right_eye[1] + right_eye[3] / 2.0)
-
-    dx = c2[0] - c1[0]
-    if dx < fw * 0.22:
-        return None
-
-    angle_deg = float(np.degrees(np.arctan2(c2[1] - c1[1], dx)))
-    if abs(angle_deg) > 18.0:
-        return None
-    return angle_deg
-
-
-def crop_to_target_ratio(
-    img: np.ndarray,
-    target_w_px: int,
-    target_h_px: int,
-    face_cascade,
-    face_center: bool,
-    trim_border: bool = True,
-    face_scale: float = 2.45
-) -> np.ndarray:
-    if trim_border:
-        img = trim_scan_border(img)
-
-    ch, cw = img.shape[:2]
-    target_ratio = target_w_px / float(target_h_px)
-
-    if face_center and face_cascade is not None:
-        f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        faces = face_cascade.detectMultiScale(
-            f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
-        )
-        if len(faces) > 0:
-            fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-            face_cx = fx + fw / 2.0
-            face_cy = fy + fh * 0.46
-
-            crop_h = max(1, int(round(fh * face_scale)))
-            crop_w = max(1, int(round(crop_h * target_ratio)))
-
-            x1 = int(round(face_cx - crop_w / 2.0))
-            y1 = int(round(face_cy - crop_h * 0.40))
-            x2 = x1 + crop_w
-            y2 = y1 + crop_h
-
-            # Tạo nền trắng để pad khi ảnh thiếu biên, giữ mặt luôn đều và không bị méo tỷ lệ
-            canvas = np.full((crop_h, crop_w, 3), 255, dtype=np.uint8)
-            sx1, sy1 = max(0, x1), max(0, y1)
-            sx2, sy2 = min(cw, x2), min(ch, y2)
-            if sx2 > sx1 and sy2 > sy1:
-                dx1 = sx1 - x1
-                dy1 = sy1 - y1
-                canvas[dy1:dy1 + (sy2 - sy1), dx1:dx1 + (sx2 - sx1)] = img[sy1:sy2, sx1:sx2]
-            return cv2.resize(canvas, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
-
-    # Fallback: căn giữa theo đúng target_ratio
-    if cw / float(ch) > target_ratio:
-        crop_h = ch
-        crop_w = int(crop_h * target_ratio)
-        x1 = (cw - crop_w) // 2
-        cropped = img[:, x1:x1 + crop_w]
-    else:
-        crop_w = cw
-        crop_h = int(crop_w / target_ratio)
-        y1 = (ch - crop_h) // 2
-        cropped = img[y1:y1 + crop_h, :]
-
-    return cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
-
 
 def auto_straighten_and_crop(
     pil_img: Image.Image,
     target_w_px=584,
-    target_h_px=1076,
+    target_h_px=892,
     auto_trim_scan=True,
     face_center=True,
-    smart_straight_only=True,
-    trim_border=True,
-    face_scale=2.45
+    face_scale=2.38,
+    smart_straight_only=False
 ):
     work_img = pil_img.convert("RGB")
     if max(work_img.size) > MAX_IMAGE_SIDE:
@@ -271,35 +185,90 @@ def auto_straighten_and_crop(
         work_img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
 
     img = cv2.cvtColor(np.array(work_img), cv2.COLOR_RGB2BGR)
-    face_cascade = get_cached_face_cascade() if (face_center or auto_trim_scan) else None
+    h, w = img.shape[:2]
+    mode_parts = []
 
-    eye_angle = estimate_eye_tilt_angle(img, face_cascade) if auto_trim_scan else None
-    tilt_angle = eye_angle if eye_angle is not None else 0.0
+    if auto_trim_scan:
+        found = detect_inner_photo_rect(img)
+        if found is not None:
+            c, (x, y, bw, bh) = found
+            rect = cv2.minAreaRect(c)
+            (_, _), (rw, rh), angle = rect
+            skew = angle if rw < rh else angle + 90
+            if skew > 45:
+                skew -= 90
+            elif skew < -45:
+                skew += 90
 
-    if not auto_trim_scan or (smart_straight_only and abs(tilt_angle) < 2.2):
-        resized = crop_to_target_ratio(
-            img,
-            target_w_px,
-            target_h_px,
-            face_cascade,
-            face_center=face_center,
-            trim_border=trim_border,
-            face_scale=face_scale
-        )
-        return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), "Giữ góc (đã căn mặt)"
+            if (not smart_straight_only or abs(skew) >= 1.2) and 0.3 <= abs(skew) <= 25.0:
+                img = rotate_image_white_bg(img, skew)
+                mode_parts.append(f"nắn {skew:+.1f}°")
+                found2 = detect_inner_photo_rect(img)
+                if found2 is not None:
+                    _, (x, y, bw, bh) = found2
 
-    img = rotate_image_white_bg(img, tilt_angle)
-    resized = crop_to_target_ratio(
-        img,
-        target_w_px,
-        target_h_px,
-        face_cascade,
-        face_center=face_center,
-        trim_border=trim_border,
-        face_scale=face_scale
-    )
-    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), f"Đã nắn {tilt_angle:+.1f}°"
+            pad_x = int(bw * 0.04)
+            pad_y = int(bh * 0.04)
+            x1 = max(0, x + pad_x)
+            y1 = max(0, y + pad_y)
+            x2 = min(w, x + bw - pad_x)
+            y2 = min(h, y + bh - pad_y)
+            if (x2 - x1) > 60 and (y2 - y1) > 60:
+                img = img[y1:y2, x1:x2]
+                mode_parts.append("cắt khung")
 
+        img = trim_white_margins_strict(img)
+
+    ch, cw = img.shape[:2]
+    target_ratio = target_w_px / float(target_h_px)
+    cropped = None
+
+    if face_center:
+        face_cascade = get_cached_face_cascade()
+        if face_cascade is not None:
+            f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            faces = face_cascade.detectMultiScale(
+                f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
+            )
+            if len(faces) > 0:
+                fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+                face_cx = fx + fw / 2.0
+                face_cy = fy + fh * 0.45
+
+                ideal_h = int(fh * face_scale)
+                ideal_w = int(ideal_h * target_ratio)
+
+                if ideal_w > cw or ideal_h > ch:
+                    if cw / float(ch) > target_ratio:
+                        crop_h = ch
+                        crop_w = int(crop_h * target_ratio)
+                    else:
+                        crop_w = cw
+                        crop_h = int(crop_w / target_ratio)
+                else:
+                    crop_w = ideal_w
+                    crop_h = ideal_h
+
+                x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
+                y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
+                cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
+                mode_parts.append("căn mặt")
+
+    if cropped is None:
+        if cw / float(ch) > target_ratio:
+            crop_h = ch
+            crop_w = int(crop_h * target_ratio)
+            x1 = (cw - crop_w) // 2
+            cropped = img[:, x1:x1 + crop_w]
+        else:
+            crop_w = cw
+            crop_h = int(crop_w / target_ratio)
+            y1 = (ch - crop_h) // 2
+            cropped = img[y1:y1 + crop_h, :]
+
+    resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
+    label = ", ".join(mode_parts) if mode_parts else "giữ nguyên"
+    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), label
 
 @st.cache_data(show_spinner=False)
 def cached_crop_image(
@@ -317,11 +286,10 @@ def cached_crop_image(
         pil,
         target_w_px=target_w_px,
         target_h_px=target_h_px,
-        auto_trim_scan=auto_trim_scan,
+        auto_trim_scan=(auto_trim_scan or trim_border),
         face_center=face_center,
-        smart_straight_only=smart_straight_only,
-        trim_border=trim_border,
         face_scale=face_scale,
+        smart_straight_only=smart_straight_only,
     )
     buf = io.BytesIO()
     out_pil.save(buf, format="JPEG", quality=92)

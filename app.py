@@ -568,48 +568,30 @@ def set_paragraph_keep_with_next(paragraph, keep_next=True, keep_together=True):
 
 
 def get_layout_params(layout_mode: str = "student"):
-    if layout_mode == "teacher":
-        return dict(
-            top_margin=0.75,
-            bottom_margin=0.75,
-            left_margin=0.80,
-            right_margin=0.80,
-            img_cell_w=3.04,
-            txt_cell_w=5.96,
-            gap_w=0.80,
-            head_h=1.15,
-            body_h=4.60,
-            pic_w=2.92,
-            pic_h=4.48,
-            gap_row_h=0.28,
-            header_font_pt=10.5,
-            header_bold=True,
-            role_font_pt=13.5,
-            txt_pad=dict(top=40, bottom=40, left=50, right=50),
-            img_pad=dict(top=10, bottom=10, left=10, right=10),
-            target_w_px=584,
-            target_h_px=896,
-        )
+    # Dung chung kich thuoc va font theo mau CE K17 LK.docx
+    # Moi the rong 9.306 cm; 2 the + khe giua = 19.00 cm.
     return dict(
-        top_margin=0.50,
-        bottom_margin=0.50,
-        left_margin=0.30,
-        right_margin=0.30,
-        img_cell_w=3.20,
-        txt_cell_w=5.80,
-        gap_w=0.40,
-        head_h=1.05,
-        body_h=4.85,
-        pic_w=3.08,
-        pic_h=4.73,
+        top_margin=1.0,
+        bottom_margin=1.0,
+        left_margin=1.0,
+        right_margin=1.0,
+        img_cell_w=3.055,
+        txt_cell_w=6.251,
+        gap_w=0.388,
+        head_h=1.228,
+        body_h=4.588,
+        pic_w=3.037,
+        pic_h=4.556,
         gap_row_h=0.0,
         header_font_pt=10.0,
         header_bold=False,
-        role_font_pt=13.0,
-        txt_pad=dict(top=30, bottom=30, left=45, right=45),
-        img_pad=dict(top=10, bottom=10, left=10, right=10),
+        role_font_pt=15.0,
+        name_font_pt=16.0,
+        course_font_pt=13.5,
+        txt_pad=dict(top=0, bottom=0, left=0, right=0),
+        img_pad=dict(top=0, bottom=0, left=0, right=0),
         target_w_px=584,
-        target_h_px=897,
+        target_h_px=876,
     )
 
 
@@ -702,14 +684,14 @@ def build_cards_docx(
 
             set_cell_border(c_head, top=b_solid, left=b_solid, right=b_solid, bottom=b_solid)
             set_cell_fill(c_head, "FFFFFF")
-            set_cell_margins(c_head, top=15, bottom=15, left=35, right=35)
+            set_cell_margins(c_head, top=0, bottom=0, left=0, right=0)
             c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
 
             p1 = c_head.paragraphs[0]
             p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p1.paragraph_format.space_before = Pt(0)
-            p1.paragraph_format.space_after = Pt(1 if layout_mode == "teacher" else 0)
-            p1.paragraph_format.line_spacing = 1.05 if layout_mode == "teacher" else 1.0
+            p1.paragraph_format.space_after = Pt(0)
+            p1.paragraph_format.line_spacing = 1.0
             set_paragraph_keep_with_next(p1, keep_next=True, keep_together=True)
             r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
             r1.font.name = "Times New Roman"
@@ -720,7 +702,7 @@ def build_cards_docx(
             p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p2.paragraph_format.space_before = Pt(0)
             p2.paragraph_format.space_after = Pt(0)
-            p2.paragraph_format.line_spacing = 1.05 if layout_mode == "teacher" else 1.0
+            p2.paragraph_format.line_spacing = 1.0
             set_paragraph_keep_with_next(p2, keep_next=True, keep_together=True)
             r2 = p2.add_run("NGUYỄN TRÌNH")
             r2.font.name = "Times New Roman"
@@ -757,18 +739,21 @@ def build_cards_docx(
             p_t1 = c_txt.paragraphs[0]
             p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t1.paragraph_format.space_before = Pt(0)
-            p_t1.paragraph_format.space_after = Pt(8 if layout_mode == "teacher" else 6)
+            p_t1.paragraph_format.space_after = Pt(0)
+            p_t1.paragraph_format.space_before = Pt(2.95)
+            p_t1.paragraph_format.line_spacing = 1.0
             set_paragraph_keep_with_next(p_t1, keep_next=True, keep_together=True)
             rt1 = p_t1.add_run(role_title)
             rt1.font.name = "Times New Roman"
             rt1.font.size = Pt(role_font_pt)
             rt1.bold = True
 
-            name_font_pt = 15.0 if len(full_name) <= 17 else (13.0 if len(full_name) <= 22 else 11.5)
+            name_font_pt = p["name_font_pt"]
             p_t2 = c_txt.add_paragraph()
             p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t2.paragraph_format.space_before = Pt(0)
-            p_t2.paragraph_format.space_after = Pt(8 if layout_mode == "teacher" else 6)
+            p_t2.paragraph_format.space_after = Pt(0)
+            p_t2.paragraph_format.line_spacing = 1.0
             set_paragraph_keep_with_next(p_t2, keep_next=True, keep_together=True)
             rt2 = p_t2.add_run(full_name)
             rt2.font.name = "Times New Roman"
@@ -777,7 +762,7 @@ def build_cards_docx(
             rt2.font.color.rgb = RGBColor(0, 0, 0)
 
             hang_full = f"{rank_prefix} {hang_text}"
-            hang_font_pt = 12.5 if len(hang_full) <= 23 else 11.0
+            hang_font_pt = p["course_font_pt"]
             p_t3 = c_txt.add_paragraph()
             p_t3.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t3.paragraph_format.space_before = Pt(0)
@@ -797,7 +782,7 @@ def build_cards_docx(
         else:
             p_spacer = doc.add_paragraph()
             p_spacer.paragraph_format.space_before = Pt(0)
-            p_spacer.paragraph_format.space_after = Pt(3)
+            p_spacer.paragraph_format.space_after = Pt(8)
             p_spacer.paragraph_format.line_spacing = 1.0
             r_sp = p_spacer.add_run()
             r_sp.font.size = Pt(2)

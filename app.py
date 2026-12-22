@@ -3,6 +3,9 @@ import os
 import re
 import unicodedata
 import zipfile
+import tempfile
+import subprocess
+import hashlib
 import cv2
 import numpy as np
 import pandas as pd
@@ -34,6 +37,9 @@ def reset_student_tab():
     st.session_state["student_uploader_key"] += 1
     st.session_state.pop("student_docx_bytes", None)
     st.session_state.pop("student_docx_name", None)
+    st.session_state.pop("student_pdf_bytes", None)
+    st.session_state.pop("student_pdf_name", None)
+    st.session_state.pop("student_review_approved", None)
     st.rerun()
 
 
@@ -41,6 +47,9 @@ def reset_teacher_tab():
     st.session_state["teacher_uploader_key"] += 1
     st.session_state.pop("teacher_docx_bytes", None)
     st.session_state.pop("teacher_docx_name", None)
+    st.session_state.pop("teacher_pdf_bytes", None)
+    st.session_state.pop("teacher_pdf_name", None)
+    st.session_state.pop("teacher_review_approved", None)
     st.rerun()
 
 
@@ -567,28 +576,21 @@ def set_paragraph_keep_with_next(paragraph, keep_next=True, keep_together=True):
         pPr.append(OxmlElement("w:keepLines"))
 
 
-def set_paragraph_no_wrap(paragraph):
-    """Giữ toàn bộ họ tên trên một dòng trong Word."""
-    pPr = paragraph._p.get_or_add_pPr()
-    if pPr.find(qn("w:nowrap")) is None:
-        pPr.append(OxmlElement("w:nowrap"))
-
-
 def get_layout_params(layout_mode: str = "student"):
-    # Dung chung kich thuoc va font theo mau CE K17 LK.docx
-    # Moi the rong 9.306 cm; 2 the + khe giua = 19.00 cm.
+    # Kích thước mới: mỗi thẻ rộng đúng 9.00 cm (90 mm).
+    # Giữ nguyên chiều cao khung cũ và khe giữa hai thẻ.
     return dict(
         top_margin=1.0,
         bottom_margin=1.0,
         left_margin=1.0,
         right_margin=1.0,
-        img_cell_w=3.055,
-        txt_cell_w=6.251,
+        img_cell_w=3.000,
+        txt_cell_w=6.000,
         gap_w=0.388,
         head_h=1.228,
         body_h=4.588,
-        pic_w=3.037,
-        pic_h=4.556,
+        pic_w=3.000,
+        pic_h=4.500,
         gap_row_h=0.0,
         header_font_pt=10.0,
         header_bold=False,
@@ -755,28 +757,13 @@ def build_cards_docx(
             rt1.font.size = Pt(role_font_pt)
             rt1.bold = True
 
-            # Họ tên luôn nằm trên MỘT dòng; tên dài tự giảm cỡ chữ vừa đủ.
-            # Tên 3 chữ như "TRƯƠNG THANH ĐÔNG" dùng 13.5 pt để không bị xuống dòng.
-            word_count = len(str(full_name).split())
-            name_len = len(str(full_name))
-            if name_len <= 14:
-                name_font_pt = 16.0
-            elif name_len <= 19 and word_count <= 3:
-                name_font_pt = 13.5
-            elif name_len <= 23:
-                name_font_pt = 12.5
-            elif name_len <= 27:
-                name_font_pt = 11.5
-            else:
-                name_font_pt = 10.5
-
+            name_font_pt = p["name_font_pt"]
             p_t2 = c_txt.add_paragraph()
             p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t2.paragraph_format.space_before = Pt(0)
             p_t2.paragraph_format.space_after = Pt(0)
             p_t2.paragraph_format.line_spacing = 1.0
             set_paragraph_keep_with_next(p_t2, keep_next=True, keep_together=True)
-            set_paragraph_no_wrap(p_t2)
             rt2 = p_t2.add_run(full_name)
             rt2.font.name = "Times New Roman"
             rt2.font.size = Pt(name_font_pt)
@@ -812,6 +799,78 @@ def build_cards_docx(
     out = io.BytesIO()
     doc.save(out)
     return out.getvalue()
+
+
+def convert_docx_to_pdf(docx_bytes: bytes) -> bytes:
+    """Chuyển DOCX sang PDF bằng LibreOffice headless (cài qua packages.txt)."""
+    office_bin = shutil.which("soffice") or shutil.which("libreoffice")
+    if not office_bin:
+        raise RuntimeError(
+            "Không tìm thấy LibreOffice. Hãy cài libreoffice-writer trong packages.txt "
+            "và khởi động lại dịch vụ."
+        )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        input_path = os.path.join(temp_dir, "cards.docx")
+        output_path = os.path.join(temp_dir, "cards.pdf")
+        with open(input_path, "wb") as f:
+            f.write(docx_bytes)
+
+        result = subprocess.run(
+            [
+                office_bin,
+                "--headless",
+                "--convert-to", "pdf",
+                "--outdir", temp_dir,
+                input_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if result.returncode != 0 or not os.path.exists(output_path):
+            details = (result.stderr or result.stdout or "Không rõ nguyên nhân").strip()
+            raise RuntimeError(f"LibreOffice không chuyển được PDF: {details[:700]}")
+
+        with open(output_path, "rb") as f:
+            return f.read()
+
+
+def review_item_key(card: dict) -> str:
+    """Khóa duyệt theo đúng người + nội dung ảnh, không dùng số thứ tự dòng."""
+    image = card.get("image_bytes") or b""
+    image_hash = hashlib.sha256(image).hexdigest() if image else ""
+    raw = "|".join([
+        str(card.get("name", "")),
+        str(card.get("course", "")),
+        str(card.get("file", "")),
+        image_hash,
+    ])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def make_review_table(cards: list, key_prefix: str) -> pd.DataFrame:
+    """Tạo bảng duyệt riêng; mặc định chưa duyệt để tránh xuất nhầm."""
+    previous = st.session_state.get(f"{key_prefix}_approved", {})
+    rows = []
+    for idx, card in enumerate(cards):
+        rows.append({
+            "Duyệt": bool(previous.get(review_item_key(card), False)),
+            "STT": idx + 1,
+            "Họ và tên": card.get("name", ""),
+            "Hạng/Khóa": card.get("course", ""),
+            "Ảnh": "Có ảnh" if card.get("image_bytes") else "Thiếu ảnh",
+            "Xử lý": card.get("mode", "—"),
+        })
+    return pd.DataFrame(rows)
+
+
+def save_review_state(review_df: pd.DataFrame, key_prefix: str, cards: list):
+    st.session_state[f"{key_prefix}_approved"] = {
+        review_item_key(cards[i]): bool(review_df.iloc[i]["Duyệt"])
+        for i in range(min(len(cards), len(review_df)))
+    }
 
 
 def parse_uploaded_images(uploaded_files) -> tuple:
@@ -870,8 +929,12 @@ with st.sidebar:
         st.session_state["_last_crop_settings"] = crop_settings
         st.session_state.pop("student_docx_bytes", None)
         st.session_state.pop("student_docx_name", None)
+        st.session_state.pop("student_pdf_bytes", None)
+        st.session_state.pop("student_pdf_name", None)
         st.session_state.pop("teacher_docx_bytes", None)
         st.session_state.pop("teacher_docx_name", None)
+        st.session_state.pop("teacher_pdf_bytes", None)
+        st.session_state.pop("teacher_pdf_name", None)
 
 s_layout = get_layout_params("student")
 t_layout = get_layout_params("teacher")
@@ -899,35 +962,77 @@ with tab_hoc_vien:
     with col_s_cfg2:
         student_only_matched = st.checkbox("Chỉ xuất học viên đã có ảnh", value=False, key="student_only_matched")
 
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("**1️⃣ Tải danh sách Excel học viên**")
-        excel_file = st.file_uploader(
-            "Chọn file Excel (.xlsx, .xls)",
-            type=["xlsx", "xls"],
-            key=f"student_excel_{st.session_state['student_uploader_key']}"
-        )
-        selected_sheet = None
-        df_students = pd.DataFrame()
-        if excel_file:
-            excel_bytes = excel_file.getvalue()
-            xls = pd.ExcelFile(io.BytesIO(excel_bytes))
-            default_idx = 0
-            for idx, s in enumerate(xls.sheet_names):
-                if s.lower() in ["danh_sach", "phan_cong_gv"]:
-                    default_idx = idx
-                    break
-            selected_sheet = st.selectbox("Chọn Sheet danh sách:", xls.sheet_names, index=default_idx, key="student_sheet")
-            df_students = load_person_excel(excel_bytes, selected_sheet, default_course="CE-16")
-            st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
+    student_source_mode = st.radio(
+        "Nguồn danh sách học viên:",
+        ["File Excel (.xlsx, .xls)", "Nhập thủ công 1–2 học viên"],
+        horizontal=True,
+        key="student_source_mode"
+    )
 
-    with col2:
-        st.markdown("**2️⃣ Tải thư mục ảnh học viên**")
+    df_students = pd.DataFrame()
+    selected_sheet = None
+    student_uploads = None
+
+    if student_source_mode == "File Excel (.xlsx, .xls)":
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**1️⃣ Tải danh sách Excel học viên**")
+            excel_file = st.file_uploader(
+                "Chọn file Excel (.xlsx, .xls)",
+                type=["xlsx", "xls"],
+                key=f"student_excel_{st.session_state['student_uploader_key']}"
+            )
+            if excel_file:
+                excel_bytes = excel_file.getvalue()
+                xls = pd.ExcelFile(io.BytesIO(excel_bytes))
+                default_idx = 0
+                for idx, sheet_name in enumerate(xls.sheet_names):
+                    if sheet_name.lower() in ["danh_sach", "phan_cong_gv"]:
+                        default_idx = idx
+                        break
+                selected_sheet = st.selectbox(
+                    "Chọn Sheet danh sách:", xls.sheet_names,
+                    index=default_idx, key="student_sheet"
+                )
+                df_students = load_person_excel(excel_bytes, selected_sheet, default_course="CE-16")
+                st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
+        with col2:
+            st.markdown("**2️⃣ Tải ảnh học viên**")
+            student_uploads = st.file_uploader(
+                "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP",
+                type=["jpg", "jpeg", "png", "webp", "zip"],
+                accept_multiple_files=True,
+                key=f"student_imgs_{st.session_state['student_uploader_key']}"
+            )
+    else:
+        st.markdown("**Nhập thông tin trực tiếp (không cần file Excel)**")
+        st.caption("Nhập tối đa 2 học viên. Có thể để trống dòng chưa sử dụng; tên ảnh nên trùng với họ tên để tự ghép ảnh.")
+        default_student_rows = pd.DataFrame([
+            {"Họ và tên": "", "Hạng_Khóa": "CE-16"},
+            {"Họ và tên": "", "Hạng_Khóa": "CE-16"},
+        ])
+        edited_students = st.data_editor(
+            default_student_rows,
+            num_rows="fixed",
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Họ và tên": st.column_config.TextColumn("Họ và tên", required=False),
+                "Hạng_Khóa": st.column_config.TextColumn("Hạng / Khóa", required=False),
+            },
+            key=f"student_manual_editor_{st.session_state['student_uploader_key']}"
+        )
+        if edited_students is not None and not edited_students.empty:
+            df_students = edited_students.copy()
+            df_students["Họ và tên"] = df_students["Họ và tên"].fillna("").astype(str).str.strip().str.upper()
+            df_students["Hạng_Khóa"] = df_students["Hạng_Khóa"].fillna("").astype(str).str.strip()
+            df_students = df_students[df_students["Họ và tên"] != ""].reset_index(drop=True)
+        selected_sheet = "NHAP_TAY"
         student_uploads = st.file_uploader(
-            "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP",
+            "Tải ảnh học viên (JPG, PNG, WEBP hoặc ZIP)",
             type=["jpg", "jpeg", "png", "webp", "zip"],
             accept_multiple_files=True,
-            key=f"student_imgs_{st.session_state['student_uploader_key']}"
+            key=f"student_imgs_manual_{st.session_state['student_uploader_key']}"
         )
 
     s_exact, s_no_accent = parse_uploaded_images(student_uploads)
@@ -1018,28 +1123,103 @@ with tab_hoc_vien:
                     st.image(item["image_bytes"], caption=f"{item['name']} ({item['mode']})", use_container_width=True)
 
         if student_cards:
-            out_name = f"THE_HOC_VIEN_{(student_course_override or selected_sheet or 'DS').replace(' ', '_')}.docx"
-            if st.button("🛠️ TẠO FILE WORD THẺ HỌC VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_student_docx"):
-                with st.spinner("Đang dựng file Word học viên..."):
-                    st.session_state["student_docx_bytes"] = build_cards_docx(
-                        student_cards,
-                        course_override=student_course_override,
-                        role_title="HỌC VIÊN TẬP LÁI XE",
-                        rank_prefix="TẬP LÁI XE HẠNG:",
-                        default_course="CE-16",
-                        layout_mode="student"
+            st.subheader("3️⃣ Duyệt ảnh và danh sách trước khi xuất")
+            st.caption(
+                "Đánh dấu cột Duyệt cho từng thẻ muốn xuất. Mặc định tất cả đều chưa duyệt; "
+                "chỉ những dòng đã tích mới được đưa vào DOCX/PDF."
+            )
+
+            review_s = make_review_table(student_cards, "student_review")
+            edited_review_s = st.data_editor(
+                review_s,
+                use_container_width=True,
+                hide_index=True,
+                disabled=["STT", "Họ và tên", "Hạng/Khóa", "Ảnh", "Xử lý"],
+                column_config={
+                    "Duyệt": st.column_config.CheckboxColumn(
+                        "Duyệt",
+                        help="Tích chọn thẻ đã kiểm tra và đồng ý xuất.",
+                        default=False
                     )
-                    st.session_state["student_docx_name"] = out_name
+                },
+                key=f"student_review_table_{st.session_state['student_uploader_key']}_{review_widget_signature(student_cards)}"
+            )
+            save_review_state(edited_review_s, "student_review", student_cards)
+            approved_student_cards = [
+                student_cards[i]
+                for i in range(min(len(student_cards), len(edited_review_s)))
+                if bool(edited_review_s.iloc[i]["Duyệt"])
+            ]
+            invalidate_export_if_changed(
+                "student",
+                approved_student_cards,
+                extra=f"{student_course_override}|{selected_sheet or ''}"
+            )
+            missing_approved = sum(1 for c in approved_student_cards if not c.get("image_bytes"))
+            a1, a2, a3 = st.columns(3)
+            a1.metric("Tổng thẻ", len(student_cards))
+            a2.metric("Đã duyệt", len(approved_student_cards))
+            a3.metric("Đã duyệt nhưng thiếu ảnh", missing_approved)
+
+            if missing_approved:
+                st.warning(
+                    "Có thẻ đã duyệt nhưng chưa có ảnh. Những thẻ này sẽ được xuất với ô "
+                    "“Chưa có ảnh”. Bỏ tích nếu không muốn xuất các thẻ đó."
+                )
+
+            out_base = f"THE_HOC_VIEN_{(student_course_override or selected_sheet or 'DS').replace(' ', '_')}"
+            if st.button(
+                "🛠️ TẠO DOCX + PDF THẺ HỌC VIÊN",
+                type="primary",
+                use_container_width=True,
+                key="btn_student_docx"
+            ):
+                if not approved_student_cards:
+                    st.warning("Bạn cần duyệt ít nhất một thẻ trước khi xuất.")
+                else:
+                    with st.spinner("Đang tạo DOCX và chuyển PDF..."):
+                        student_docx = build_cards_docx(
+                            approved_student_cards,
+                            course_override=student_course_override,
+                            role_title="HỌC VIÊN TẬP LÁI XE",
+                            rank_prefix="TẬP LÁI XE HẠNG:",
+                            default_course="CE-16",
+                            layout_mode="student"
+                        )
+                        st.session_state["student_docx_bytes"] = student_docx
+                        st.session_state["student_docx_name"] = f"{out_base}.docx"
+                        try:
+                            st.session_state["student_pdf_bytes"] = convert_docx_to_pdf(student_docx)
+                            st.session_state["student_pdf_name"] = f"{out_base}.pdf"
+                            st.session_state.pop("student_pdf_error", None)
+                            st.success("Đã tạo thành công cả DOCX và PDF.")
+                        except Exception as exc:
+                            st.session_state.pop("student_pdf_bytes", None)
+                            st.session_state.pop("student_pdf_name", None)
+                            st.session_state["student_pdf_error"] = str(exc)
+                            st.warning("Đã tạo DOCX; PDF chưa tạo được. Kiểm tra cấu hình LibreOffice.")
 
             if st.session_state.get("student_docx_bytes"):
                 st.download_button(
-                    label="📥 TẢI FILE WORD THẺ HỌC VIÊN (.DOCX)",
+                    label="📥 TẢI FILE WORD (.DOCX)",
                     data=st.session_state["student_docx_bytes"],
-                    file_name=st.session_state.get("student_docx_name", out_name),
+                    file_name=st.session_state.get("student_docx_name", f"{out_base}.docx"),
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     use_container_width=True,
                     key="dl_student_docx"
                 )
+            if st.session_state.get("student_pdf_bytes"):
+                st.download_button(
+                    label="📥 TẢI FILE PDF (.PDF)",
+                    data=st.session_state["student_pdf_bytes"],
+                    file_name=st.session_state.get("student_pdf_name", f"{out_base}.pdf"),
+                    mime="application/pdf",
+                    use_container_width=True,
+                    key="dl_student_pdf"
+                )
+            if st.session_state.get("student_pdf_error"):
+                st.error(st.session_state["student_pdf_error"])
+
 
 # ------------------------------------------
 # TAB 2: THẺ GIÁO VIÊN (KÍCH THƯỚC THEO APP 86)
@@ -1314,25 +1494,99 @@ with tab_giao_vien:
                         use_container_width=True
                     )
 
-        g_out_name = "PHU_HIEU_GIAO_VIEN_TONG_HOP.docx"
-        if st.button("🛠️ TẠO FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_teacher_docx"):
-            with st.spinner("Đang dựng file Word phù hiệu giáo viên..."):
-                st.session_state["teacher_docx_bytes"] = build_cards_docx(
-                    teacher_cards,
-                    course_override="",
-                    role_title="GIÁO VIÊN DẠY LÁI XE",
-                    rank_prefix=teacher_rank_prefix.strip() or "DẠY LÁI XE HẠNG:",
-                    default_course="B2",
-                    layout_mode="teacher"
+        st.subheader("3️⃣ Duyệt ảnh và danh sách trước khi xuất")
+        st.caption(
+            "Đánh dấu cột Duyệt cho từng thẻ muốn xuất. Mặc định tất cả đều chưa duyệt; "
+            "chỉ những dòng đã tích mới được đưa vào DOCX/PDF."
+        )
+        review_g = make_review_table(teacher_cards, "teacher_review")
+        edited_review_g = st.data_editor(
+            review_g,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["STT", "Họ và tên", "Hạng/Khóa", "Ảnh", "Xử lý"],
+            column_config={
+                "Duyệt": st.column_config.CheckboxColumn(
+                    "Duyệt",
+                    help="Tích chọn thẻ đã kiểm tra và đồng ý xuất.",
+                    default=False
                 )
-                st.session_state["teacher_docx_name"] = g_out_name
+            },
+            key=f"teacher_review_table_{st.session_state['teacher_uploader_key']}_{review_widget_signature(teacher_cards)}"
+        )
+        save_review_state(edited_review_g, "teacher_review", teacher_cards)
+        approved_teacher_cards = [
+            teacher_cards[i]
+            for i in range(min(len(teacher_cards), len(edited_review_g)))
+            if bool(edited_review_g.iloc[i]["Duyệt"])
+        ]
+        invalidate_export_if_changed(
+            "teacher",
+            approved_teacher_cards,
+            extra=teacher_rank_prefix.strip() or "DẠY LÁI XE HẠNG:"
+        )
+        missing_approved_g = sum(1 for c in approved_teacher_cards if not c.get("image_bytes"))
+        a1, a2, a3 = st.columns(3)
+        a1.metric("Tổng thẻ", len(teacher_cards))
+        a2.metric("Đã duyệt", len(approved_teacher_cards))
+        a3.metric("Đã duyệt nhưng thiếu ảnh", missing_approved_g)
+
+        if missing_approved_g:
+            st.warning(
+                "Có thẻ đã duyệt nhưng chưa có ảnh. Những thẻ này sẽ được xuất với ô "
+                "“Chưa có ảnh”. Bỏ tích nếu không muốn xuất các thẻ đó."
+            )
+
+        g_out_base = "PHU_HIEU_GIAO_VIEN_TONG_HOP"
+        if st.button(
+            "🛠️ TẠO DOCX + PDF PHÙ HIỆU GIÁO VIÊN",
+            type="primary",
+            use_container_width=True,
+            key="btn_teacher_docx"
+        ):
+            if not approved_teacher_cards:
+                st.warning("Bạn cần duyệt ít nhất một thẻ trước khi xuất.")
+            else:
+                with st.spinner("Đang tạo DOCX và chuyển PDF..."):
+                    teacher_docx = build_cards_docx(
+                        approved_teacher_cards,
+                        course_override="",
+                        role_title="GIÁO VIÊN DẠY LÁI XE",
+                        rank_prefix=teacher_rank_prefix.strip() or "DẠY LÁI XE HẠNG:",
+                        default_course="B2",
+                        layout_mode="teacher"
+                    )
+                    st.session_state["teacher_docx_bytes"] = teacher_docx
+                    st.session_state["teacher_docx_name"] = f"{g_out_base}.docx"
+                    try:
+                        st.session_state["teacher_pdf_bytes"] = convert_docx_to_pdf(teacher_docx)
+                        st.session_state["teacher_pdf_name"] = f"{g_out_base}.pdf"
+                        st.session_state.pop("teacher_pdf_error", None)
+                        st.success("Đã tạo thành công cả DOCX và PDF.")
+                    except Exception as exc:
+                        st.session_state.pop("teacher_pdf_bytes", None)
+                        st.session_state.pop("teacher_pdf_name", None)
+                        st.session_state["teacher_pdf_error"] = str(exc)
+                        st.warning("Đã tạo DOCX; PDF chưa tạo được. Kiểm tra cấu hình LibreOffice.")
 
         if st.session_state.get("teacher_docx_bytes"):
             st.download_button(
-                label="📥 TẢI FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)",
+                label="📥 TẢI FILE WORD (.DOCX)",
                 data=st.session_state["teacher_docx_bytes"],
-                file_name=st.session_state.get("teacher_docx_name", g_out_name),
+                file_name=st.session_state.get("teacher_docx_name", f"{g_out_base}.docx"),
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 use_container_width=True,
                 key="dl_teacher_docx"
             )
+        if st.session_state.get("teacher_pdf_bytes"):
+            st.download_button(
+                label="📥 TẢI FILE PDF (.PDF)",
+                data=st.session_state["teacher_pdf_bytes"],
+                file_name=st.session_state.get("teacher_pdf_name", f"{g_out_base}.pdf"),
+                mime="application/pdf",
+                use_container_width=True,
+                key="dl_teacher_pdf"
+            )
+        if st.session_state.get("teacher_pdf_error"):
+            st.error(st.session_state["teacher_pdf_error"])
+

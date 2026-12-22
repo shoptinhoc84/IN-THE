@@ -850,6 +850,12 @@ def review_item_key(card: dict) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def review_widget_signature(cards: list) -> str:
+    """Tạo chữ ký ổn định cho bảng duyệt; thay đổi khi danh sách/ảnh thay đổi."""
+    payload = "|".join(review_item_key(card) for card in cards)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def make_review_table(cards: list, key_prefix: str) -> pd.DataFrame:
     """Tạo bảng duyệt riêng; mặc định chưa duyệt để tránh xuất nhầm."""
     previous = st.session_state.get(f"{key_prefix}_approved", {})

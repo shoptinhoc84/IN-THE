@@ -567,6 +567,13 @@ def set_paragraph_keep_with_next(paragraph, keep_next=True, keep_together=True):
         pPr.append(OxmlElement("w:keepLines"))
 
 
+def set_paragraph_no_wrap(paragraph):
+    """Giữ toàn bộ họ tên trên một dòng trong Word."""
+    pPr = paragraph._p.get_or_add_pPr()
+    if pPr.find(qn("w:nowrap")) is None:
+        pPr.append(OxmlElement("w:nowrap"))
+
+
 def get_layout_params(layout_mode: str = "student"):
     # Dung chung kich thuoc va font theo mau CE K17 LK.docx
     # Moi the rong 9.306 cm; 2 the + khe giua = 19.00 cm.
@@ -748,13 +755,28 @@ def build_cards_docx(
             rt1.font.size = Pt(role_font_pt)
             rt1.bold = True
 
-            name_font_pt = p["name_font_pt"]
+            # Họ tên luôn nằm trên MỘT dòng; tên dài tự giảm cỡ chữ vừa đủ.
+            # Tên 3 chữ như "TRƯƠNG THANH ĐÔNG" dùng 13.5 pt để không bị xuống dòng.
+            word_count = len(str(full_name).split())
+            name_len = len(str(full_name))
+            if name_len <= 14:
+                name_font_pt = 16.0
+            elif name_len <= 19 and word_count <= 3:
+                name_font_pt = 13.5
+            elif name_len <= 23:
+                name_font_pt = 12.5
+            elif name_len <= 27:
+                name_font_pt = 11.5
+            else:
+                name_font_pt = 10.5
+
             p_t2 = c_txt.add_paragraph()
             p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_t2.paragraph_format.space_before = Pt(0)
             p_t2.paragraph_format.space_after = Pt(0)
             p_t2.paragraph_format.line_spacing = 1.0
             set_paragraph_keep_with_next(p_t2, keep_next=True, keep_together=True)
+            set_paragraph_no_wrap(p_t2)
             rt2 = p_t2.add_run(full_name)
             rt2.font.name = "Times New Roman"
             rt2.font.size = Pt(name_font_pt)

@@ -856,6 +856,20 @@ def review_widget_signature(cards: list) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def invalidate_export_if_changed(kind: str, cards: list, extra: str = "") -> None:
+    """Xóa file xuất cũ nếu danh sách thẻ đã duyệt hoặc tùy chọn thay đổi."""
+    payload = "|".join(review_item_key(card) for card in cards) + "||" + str(extra)
+    current_signature = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    state_key = f"{kind}_export_signature"
+    previous_signature = st.session_state.get(state_key)
+
+    # Lần đầu chỉ ghi nhận chữ ký; các lần sau chỉ xóa file khi nội dung đổi.
+    if previous_signature is not None and previous_signature != current_signature:
+        for suffix in ("docx_bytes", "docx_name", "pdf_bytes", "pdf_name", "pdf_error"):
+            st.session_state.pop(f"{kind}_{suffix}", None)
+    st.session_state[state_key] = current_signature
+
+
 def make_review_table(cards: list, key_prefix: str) -> pd.DataFrame:
     """Tạo bảng duyệt riêng; mặc định chưa duyệt để tránh xuất nhầm."""
     previous = st.session_state.get(f"{key_prefix}_approved", {})

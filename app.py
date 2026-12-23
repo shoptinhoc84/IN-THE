@@ -2,6 +2,7 @@ import io
 import os
 import re
 import unicodedata
+import urllib.request
 import zipfile
 import cv2
 import numpy as np
@@ -105,7 +106,7 @@ def _load_haar_cascade(filename: str):
     cascade_dir = getattr(data_obj, "haarcascades", None) if data_obj is not None else None
     if cascade_dir:
         candidates.append(os.path.join(cascade_dir, filename))
-    # Dự phòng đường dẫn thực tế trên Linux / Streamlit Cloud
+
     cv2_dir = os.path.dirname(cv2.__file__)
     candidates.append(os.path.join(cv2_dir, "data", filename))
     candidates.append(filename)
@@ -115,6 +116,20 @@ def _load_haar_cascade(filename: str):
             cascade = cv2.CascadeClassifier(path)
             if not cascade.empty():
                 return cascade
+
+    # Nếu server không có sẵn -> tự tải trực tiếp từ GitHub chính thức của OpenCV
+    local_cache = os.path.join("/tmp", filename)
+    if not os.path.exists(local_cache) or os.path.getsize(local_cache) < 10000:
+        url = f"https://raw.githubusercontent.com/opencv/opencv/master/data/haarcascades/{filename}"
+        try:
+            urllib.request.urlretrieve(url, local_cache)
+        except Exception:
+            return None
+
+    if os.path.exists(local_cache):
+        cascade = cv2.CascadeClassifier(local_cache)
+        if not cascade.empty():
+            return cascade
     return None
 
 
@@ -317,7 +332,6 @@ def auto_straighten_and_crop(
                 minSize=(int(cw * 0.14), int(ch * 0.14))
             )
             if len(faces) == 0:
-                # Dự phòng nới lỏng minNeighbors nếu ánh sáng gắt hoặc mặt hơi mờ
                 faces = face_cascade.detectMultiScale(
                     f_gray,
                     scaleFactor=1.05,

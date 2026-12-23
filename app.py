@@ -211,6 +211,50 @@ def trim_white_margins_strict(img: np.ndarray, border_thresh: int = 238, max_tri
     return img
 
 
+def trim_dark_scan_borders(img: np.ndarray, max_border_ratio: float = 0.05) -> np.ndarray:
+    """Cắt bỏ đường viền đen/xanh/xám mỏng sát 4 mép ảnh scan."""
+    h, w = img.shape[:2]
+    if h < 100 or w < 80:
+        return img
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    max_h = max(2, int(h * max_border_ratio))
+    max_w = max(2, int(w * max_border_ratio))
+
+    def is_border_line(line: np.ndarray) -> bool:
+        return float(np.mean(line)) < 210 or float(np.mean(line < 160)) > 0.35
+
+    top = 0
+    while top < max_h and is_border_line(gray[top, :]):
+        top += 1
+
+    bottom = h
+    while (h - bottom) < max_h and is_border_line(gray[bottom - 1, :]):
+        bottom -= 1
+
+    left = 0
+    while left < max_w and is_border_line(gray[:, left]):
+        left += 1
+
+    right = w
+    while (w - right) < max_w and is_border_line(gray[:, right - 1]):
+        right -= 1
+
+    # Gọt thêm 2px an toàn ở cạnh nào thực sự phát hiện có viền
+    if top > 0:
+        top = min(max_h, top + 2)
+    if bottom < h:
+        bottom = max(h - max_h, bottom - 2)
+    if left > 0:
+        left = min(max_w, left + 2)
+    if right < w:
+        right = max(w - max_w, right - 2)
+
+    if (right - left) > int(w * 0.85) and (bottom - top) > int(h * 0.85):
+        return img[top:bottom, left:right]
+    return img
+
+
 def auto_straighten_and_crop(
     pil_img: Image.Image,
     target_w_px=584,
@@ -236,8 +280,8 @@ def auto_straighten_and_crop(
         found = detect_inner_photo_rect(img)
         if found is not None:
             _, (x, y, bw, bh) = found
-            pad_x = int(bw * 0.01)
-            pad_y = int(bh * 0.01)
+            pad_x = int(bw * 0.025)
+            pad_y = int(bh * 0.025)
             x1 = max(0, x + pad_x)
             y1 = max(0, y + pad_y)
             x2 = min(w, x + bw - pad_x)
@@ -247,6 +291,7 @@ def auto_straighten_and_crop(
                 mode_parts.append("cắt khung")
 
         img = trim_white_margins_strict(img)
+        img = trim_dark_scan_borders(img)
 
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)

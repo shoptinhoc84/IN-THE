@@ -101,6 +101,9 @@ def clean_course_label(raw_val: str, default_val: str = "CE-16") -> str:
 # 2. TỰ ĐỘNG CẮT VIỀN SCAN & CROP CHUẨN KHUNG ẢNH THẺ
 # ==========================================
 def _load_haar_cascade(filename: str):
+    if not hasattr(cv2, "CascadeClassifier"):
+        return None
+
     candidates = []
     data_obj = getattr(cv2, "data", None)
     cascade_dir = getattr(data_obj, "haarcascades", None) if data_obj is not None else None
@@ -933,7 +936,7 @@ st.caption("Trung tâm GDNN và SHLX Nguyễn Trình • Tự cắt viền scan,
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý ảnh")
     if get_cached_face_cascade() is None:
-        st.warning("⚠️ Không tải được bộ nhận diện khuôn mặt Haar Cascade trên server.")
+        st.warning("⚠️ Không tải được bộ nhận diện khuôn mặt Haar Cascade trên server (kiểm tra `opencv-python-headless==4.10.0.84` trong `requirements.txt`).")
     trim_border = st.checkbox("Tự cắt viền trắng / mép scan", value=True)
     smart_straight_only = st.checkbox(
         "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",

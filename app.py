@@ -982,7 +982,7 @@ with tab_hoc_vien:
     col_s_cfg1, col_s_cfg2 = st.columns(2)
     with col_s_cfg1:
         student_course_override = st.text_input(
-            "Tên Hạng / Khóa in trên thẻ học viên (Để trống = tự lấy từ Excel)",
+            "Tên Hạng / Khóa in trên thẻ học viên (Để trống = tự lấy theo bảng/Excel)",
             value="",
             placeholder="Ví dụ: CE-16 hoặc B01-K19",
             key="student_course_override"
@@ -990,36 +990,79 @@ with tab_hoc_vien:
     with col_s_cfg2:
         student_only_matched = st.checkbox("Chỉ xuất học viên đã có ảnh", value=False, key="student_only_matched")
 
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("**1️⃣ Tải danh sách Excel học viên**")
-        excel_file = st.file_uploader(
-            "Chọn file Excel (.xlsx, .xls)",
-            type=["xlsx", "xls"],
-            key=f"student_excel_{st.session_state['student_uploader_key']}"
-        )
-        selected_sheet = None
-        df_students = pd.DataFrame()
-        if excel_file:
-            excel_bytes = excel_file.getvalue()
-            xls = pd.ExcelFile(io.BytesIO(excel_bytes))
-            default_idx = 0
-            for idx, s in enumerate(xls.sheet_names):
-                if s.lower() in ["danh_sach", "phan_cong_gv"]:
-                    default_idx = idx
-                    break
-            selected_sheet = st.selectbox("Chọn Sheet danh sách:", xls.sheet_names, index=default_idx, key="student_sheet")
-            df_students = load_person_excel(excel_bytes, selected_sheet, default_course="CE-16")
-            st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
+    student_source_mode = st.radio(
+        "Nguồn danh sách học viên:",
+        ["File Excel (.xlsx, .xls)", "Nhập / sửa tay nhanh"],
+        horizontal=True,
+        key="student_source_mode"
+    )
 
-    with col2:
-        st.markdown("**2️⃣ Tải thư mục ảnh học viên**")
-        student_uploads = st.file_uploader(
-            "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP",
-            type=["jpg", "jpeg", "png", "webp", "zip"],
-            accept_multiple_files=True,
-            key=f"student_imgs_{st.session_state['student_uploader_key']}"
-        )
+    selected_sheet = None
+    df_students = pd.DataFrame()
+    student_uploads = None
+
+    if student_source_mode == "File Excel (.xlsx, .xls)":
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**1️⃣ Tải danh sách Excel học viên**")
+            excel_file = st.file_uploader(
+                "Chọn file Excel (.xlsx, .xls)",
+                type=["xlsx", "xls"],
+                key=f"student_excel_{st.session_state['student_uploader_key']}"
+            )
+            if excel_file:
+                excel_bytes = excel_file.getvalue()
+                xls = pd.ExcelFile(io.BytesIO(excel_bytes))
+                default_idx = 0
+                for idx, s in enumerate(xls.sheet_names):
+                    if s.lower() in ["danh_sach", "phan_cong_gv"]:
+                        default_idx = idx
+                        break
+                selected_sheet = st.selectbox("Chọn Sheet danh sách:", xls.sheet_names, index=default_idx, key="student_sheet")
+                df_students = load_person_excel(excel_bytes, selected_sheet, default_course="CE-16")
+                st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
+
+        with col2:
+            st.markdown("**2️⃣ Tải thư mục ảnh học viên**")
+            student_uploads = st.file_uploader(
+                "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP",
+                type=["jpg", "jpeg", "png", "webp", "zip"],
+                accept_multiple_files=True,
+                key=f"student_imgs_{st.session_state['student_uploader_key']}"
+            )
+    else:
+        c_sm1, c_sm2 = st.columns([2, 1])
+        with c_sm1:
+            st.markdown("**1️⃣ Nhập / sửa nhanh danh sách học viên**")
+            default_student_rows = pd.DataFrame([
+                {"Họ và tên": "NGUYỄN VĂN A", "Hạng_Khóa": "CE-16"},
+                {"Họ và tên": "TRẦN VĂN B", "Hạng_Khóa": "CE-16"},
+            ])
+            edited_students = st.data_editor(
+                default_student_rows,
+                num_rows="dynamic",
+                use_container_width=True,
+                column_config={
+                    "Họ và tên": st.column_config.TextColumn("Họ và tên"),
+                    "Hạng_Khóa": st.column_config.TextColumn("Hạng / Khóa", help="Ví dụ: CE-16, B01-K19, C1...")
+                },
+                key=f"student_editor_{st.session_state['student_uploader_key']}"
+            )
+            if edited_students is not None and not edited_students.empty:
+                df_students = edited_students.copy()
+                df_students["Họ và tên"] = df_students["Họ và tên"].fillna("").astype(str).str.strip().str.upper()
+                df_students = df_students[df_students["Họ và tên"] != ""].reset_index(drop=True)
+                df_students["Hạng_Khóa"] = df_students["Hạng_Khóa"].fillna("CE-16").astype(str).apply(
+                    lambda v: clean_course_label(v, "CE-16")
+                )
+        with c_sm2:
+            st.markdown("**2️⃣ Tải ảnh học viên**")
+            student_uploads = st.file_uploader(
+                "Tải ảnh học viên (JPG, PNG, WEBP hoặc ZIP)",
+                type=["jpg", "jpeg", "png", "webp", "zip"],
+                accept_multiple_files=True,
+                key=f"student_imgs_manual_{st.session_state['student_uploader_key']}"
+            )
 
     s_exact, s_no_accent = parse_uploaded_images(student_uploads)
     if student_uploads:

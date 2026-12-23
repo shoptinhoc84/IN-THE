@@ -100,11 +100,14 @@ def clean_course_label(raw_val: str, default_val: str = "CE-16") -> str:
 # 2. TỰ ĐỘNG CẮT VIỀN SCAN & CROP CHUẨN KHUNG ẢNH THẺ
 # ==========================================
 def _load_haar_cascade(filename: str):
+    candidates = []
     data_obj = getattr(cv2, "data", None)
     cascade_dir = getattr(data_obj, "haarcascades", None) if data_obj is not None else None
-    candidates = []
     if cascade_dir:
         candidates.append(os.path.join(cascade_dir, filename))
+    # Dự phòng đường dẫn thực tế trên Linux / Streamlit Cloud
+    cv2_dir = os.path.dirname(cv2.__file__)
+    candidates.append(os.path.join(cv2_dir, "data", filename))
     candidates.append(filename)
 
     for path in candidates:
@@ -196,20 +199,27 @@ def trim_outer_scan_frame(img: np.ndarray, max_ratio: float = 0.22) -> np.ndarra
 
 def detect_main_scanned_card(img: np.ndarray):
     """
-    Tìm khung ảnh thẻ chính nằm trên tờ giấy scan.
-    Ưu tiên khung: gần chữ nhật, tỷ lệ ảnh thẻ 3x4, diện tích 28%-88%, nằm gần tâm ảnh
-    (loại bỏ mép ảnh kế bên và chữ 'Kính...').
+    Bắt khung ảnh thẻ trên giấy scan bằng Canny + Adaptive Threshold + đóng cạnh dày.
+    Khắc phục triệt để trường hợp viền mảnh, bóng mờ như ảnh Thạch Chi, Chu Văn Linh, Đoàn Hữu Thiện.
     """
     h, w = img.shape[:2]
     img_area = float(max(w * h, 1))
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    edges = cv2.Canny(blur, 30, 110)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+    # Kết hợp 2 cách tách biên để không bao giờ bị đứt nét khung
+    edges_canny = cv2.Canny(blur, 20, 80)
+    edges_adapt = cv2.adaptiveThreshold(
+        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV, 15, 4
+    )
+    combined = cv2.bitwise_or(edges_canny, edges_adapt)
 
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # Nối liền các cạnh bị đứt nhẹ nhưng không nối ra tận mép ngoài ảnh
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    closed = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+    contours, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     best = None
     best_score = -1.0
 
@@ -226,12 +236,12 @@ def detect_main_scanned_card(img: np.ndarray):
 
         w_box, h_box = (rw, rh) if rw < rh else (rh, rw)
         aspect = w_box / float(max(h_box, 1))
-        if not (0.58 < aspect < 0.88):
+        if not (0.55 < aspect < 0.90):
             continue
 
         rect_area = rw * rh
         fill_ratio = area / float(max(rect_area, 1))
-        if fill_ratio < 0.82:
+        if fill_ratio < 0.78:
             continue
 
         dist_center = np.hypot((rcx - w / 2.0) / w, (rcy - h / 2.0) / h)
@@ -306,6 +316,14 @@ def auto_straighten_and_crop(
                 minNeighbors=3,
                 minSize=(int(cw * 0.14), int(ch * 0.14))
             )
+            if len(faces) == 0:
+                # Dự phòng nới lỏng minNeighbors nếu ánh sáng gắt hoặc mặt hơi mờ
+                faces = face_cascade.detectMultiScale(
+                    f_gray,
+                    scaleFactor=1.05,
+                    minNeighbors=2,
+                    minSize=(int(cw * 0.12), int(ch * 0.12))
+                )
             if len(faces) > 0:
                 fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
 
@@ -361,6 +379,8 @@ def auto_straighten_and_crop(
                 else:
                     cropped = img[y1:y2, x1:x2]
                 mode_parts.append("căn mặt")
+        else:
+            mode_parts.append("thiếu model mặt")
 
     # 3. Fallback khi không nhận diện được mặt
     if cropped is None:
@@ -898,6 +918,8 @@ st.caption("Trung tâm GDNN và SHLX Nguyễn Trình • Tự cắt viền scan,
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý ảnh")
+    if get_cached_face_cascade() is None:
+        st.warning("⚠️ Không tải được bộ nhận diện khuôn mặt Haar Cascade trên server.")
     trim_border = st.checkbox("Tự cắt viền trắng / mép scan", value=True)
     smart_straight_only = st.checkbox(
         "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",

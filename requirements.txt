@@ -1,1 +1,7 @@
+streamlit
+pandas
+numpy
+Pillow
 opencv-python-headless==4.10.0.84
+python-docx
+openpyxl

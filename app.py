@@ -1205,10 +1205,11 @@ with st.sidebar:
 s_layout = get_layout_params("student")
 t_layout = get_layout_params("teacher")
 
-tab_hoc_vien, tab_giao_vien, tab_the_nho = st.tabs([
+tab_hoc_vien, tab_giao_vien, tab_the_nho, tab_cong_cu_anh = st.tabs([
     "🎓 Thẻ Học Viên (Lớn)",
     "🪪 Thẻ Giáo Viên (Lớn)",
-    "🔹 In Thẻ Nhỏ"
+    "🔹 In Thẻ Nhỏ",
+    "🧰 Công cụ ảnh bổ sung"
 ])
 
 # ------------------------------------------
@@ -1954,3 +1955,181 @@ with tab_the_nho:
                     use_container_width=True,
                     key="dl_small_docx"
                 )
+
+# ------------------------------------------------------------------
+# TAB 4 (MỚI): CÔNG CỤ ẢNH BỔ SUNG - ĐỘC LẬP VỚI 3 TAB CŨ
+# Không thay đổi pipeline, dữ liệu hoặc cách xuất thẻ của các tab cũ.
+# ------------------------------------------------------------------
+def collect_extra_images(uploaded_files):
+    """Đọc ảnh lẻ/ZIP vào bộ nhớ, không giải nén ra ổ đĩa."""
+    items, errors = [], []
+    allowed = (".jpg", ".jpeg", ".png", ".webp")
+    for uf in uploaded_files or []:
+        raw = uf.getvalue()
+        if uf.name.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                    for info in zf.infolist():
+                        inner = info.filename.replace("\\", "/")
+                        base = os.path.basename(inner)
+                        if info.is_dir() or not inner.lower().endswith(allowed) or base.startswith("."):
+                            continue
+                        try:
+                            data = zf.read(info)
+                            with Image.open(io.BytesIO(data)) as im:
+                                im.verify()
+                            items.append({"name": inner, "bytes": data})
+                        except Exception as exc:
+                            errors.append(f"{inner}: {exc}")
+            except Exception as exc:
+                errors.append(f"{uf.name}: ZIP không đọc được ({exc})")
+        elif uf.name.lower().endswith(allowed):
+            try:
+                with Image.open(io.BytesIO(raw)) as im:
+                    im.verify()
+                items.append({"name": uf.name, "bytes": raw})
+            except Exception as exc:
+                errors.append(f"{uf.name}: ảnh không hợp lệ ({exc})")
+    return items, errors
+
+
+with tab_cong_cu_anh:
+    st.subheader("Công cụ xử lý ảnh độc lập")
+    st.caption("Tính năng mới: duyệt từng ảnh, tinh chỉnh riêng từng người và xuất toàn bộ ảnh JPG thành ZIP. Không tác động 3 tab tạo thẻ cũ.")
+
+    extra_uploads = st.file_uploader(
+        "Tải nhiều ảnh hoặc một/nhiều file ZIP",
+        type=["jpg", "jpeg", "png", "webp", "zip"],
+        accept_multiple_files=True,
+        key="extra_image_tool_upload_v1"
+    )
+    extra_images, extra_errors = collect_extra_images(extra_uploads)
+
+    if extra_errors:
+        with st.expander(f"⚠️ Có {len(extra_errors)} tệp không đọc được"):
+            for err in extra_errors:
+                st.write(f"- {err}")
+
+    if extra_images:
+        st.success(f"Đã nạp {len(extra_images)} ảnh hợp lệ.")
+        labels = [f"{i + 1:03d} · {item['name']}" for i, item in enumerate(extra_images)]
+        selected_label = st.selectbox("Chọn ảnh để xem trước và chỉnh riêng", labels, key="extra_image_selected_v1")
+        selected_idx = labels.index(selected_label)
+        selected_item = extra_images[selected_idx]
+        person_key = f"extra_img_{selected_idx}"
+
+        with st.expander("⚙️ Cấu hình xử lý chung cho công cụ mới", expanded=True):
+            ec1, ec2, ec3 = st.columns(3)
+            with ec1:
+                extra_auto_trim = st.checkbox("Nắn nghiêng theo 2 mắt", value=False, key="extra_auto_trim_v1")
+                extra_smart = st.checkbox("Chỉ nắn khi nghiêng rõ", value=True, key="extra_smart_v1")
+            with ec2:
+                extra_trim = st.checkbox("Tự cắt viền / khung scan", value=True, key="extra_trim_v1")
+                extra_face_center = st.checkbox("Tự căn khuôn mặt", value=True, key="extra_face_center_v1")
+            with ec3:
+                extra_balance = st.checkbox("Cân bằng sáng nhẹ", value=False, key="extra_balance_v1")
+                extra_sharpen = st.checkbox("Tăng nét nhẹ", value=False, key="extra_sharpen_v1")
+            extra_zoom = st.slider("Độ zoom khuôn mặt", 1.60, 3.40, 2.45, 0.05, key="extra_zoom_v1")
+            extra_trim_edge = st.checkbox("Gọt thêm viền đen / bóng mép", value=False, key="extra_trim_edge_v1")
+
+        st.markdown("**Tinh chỉnh riêng ảnh đang chọn**")
+        ec4, ec5, ec6, ec7 = st.columns(4)
+        with ec4:
+            extra_x = st.slider("Căn ngang trái / phải (%)", -15, 15, 0, 1, key=f"{person_key}_x")
+        with ec5:
+            extra_y = st.slider("Căn dọc lên / xuống (%)", -10, 10, 0, 1, key=f"{person_key}_y")
+        with ec6:
+            extra_brightness = st.slider("Độ sáng", -40, 40, 0, 2, key=f"{person_key}_brightness")
+        with ec7:
+            extra_contrast = st.slider("Độ tương phản", 0.70, 1.40, 1.00, 0.05, key=f"{person_key}_contrast")
+
+        try:
+            preview_bytes, preview_mode = cached_crop_image(
+                selected_item["bytes"], 584, 876,
+                extra_auto_trim, extra_face_center, extra_smart,
+                extra_trim, extra_zoom, extra_x, extra_trim_edge,
+                extra_y, extra_balance, extra_sharpen,
+                extra_brightness, extra_contrast
+            )
+            pv1, pv2 = st.columns(2)
+            with pv1:
+                st.markdown("**Ảnh gốc**")
+                st.image(selected_item["bytes"], use_container_width=True)
+            with pv2:
+                st.markdown("**Ảnh sau xử lý**")
+                st.image(preview_bytes, use_container_width=True)
+                st.caption(f"Chế độ: {preview_mode}")
+        except Exception as exc:
+            preview_bytes = None
+            st.error(f"Không thể xử lý ảnh đang chọn: {exc}")
+
+        # Tự vô hiệu hóa gói ZIP cũ khi ảnh đầu vào hoặc thông số xử lý thay đổi.
+        extra_export_signature = (
+            tuple((item["name"], hash(item["bytes"])) for item in extra_images),
+            extra_auto_trim, extra_smart, extra_trim, extra_face_center,
+            extra_balance, extra_sharpen, extra_zoom, extra_trim_edge,
+            tuple((idx, st.session_state.get(f"extra_img_{idx}_x", 0),
+                   st.session_state.get(f"extra_img_{idx}_y", 0),
+                   st.session_state.get(f"extra_img_{idx}_brightness", 0),
+                   st.session_state.get(f"extra_img_{idx}_contrast", 1.0))
+                  for idx in range(len(extra_images)))
+        )
+        if st.session_state.get("_extra_export_signature_v1") != extra_export_signature:
+            st.session_state.pop("extra_image_zip_bytes_v1", None)
+            st.session_state.pop("extra_image_zip_count_v1", None)
+            st.session_state["_extra_export_signature_v1"] = extra_export_signature
+
+        st.divider()
+        st.markdown("**Xuất toàn bộ ảnh đã xử lý**")
+        st.caption("Ảnh đang chọn sẽ dùng thông số riêng vừa chỉnh. Các ảnh còn lại dùng thông số mặc định của công cụ mới.")
+        if st.button("📦 XỬ LÝ VÀ ĐÓNG GÓI TẤT CẢ ẢNH JPG", type="primary", use_container_width=True, key="extra_export_zip_btn_v1"):
+            zip_buffer = io.BytesIO()
+            report_rows = []
+            used_names = set()
+            success_count = 0
+            with st.spinner("Đang xử lý và đóng gói ảnh..."):
+                with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                    for idx, item in enumerate(extra_images):
+                        key = f"extra_img_{idx}"
+                        x_val = int(st.session_state.get(f"{key}_x", 0))
+                        y_val = int(st.session_state.get(f"{key}_y", 0))
+                        b_val = int(st.session_state.get(f"{key}_brightness", 0))
+                        c_val = float(st.session_state.get(f"{key}_contrast", 1.0))
+                        try:
+                            out_bytes, mode = cached_crop_image(
+                                item["bytes"], 584, 876,
+                                extra_auto_trim, extra_face_center, extra_smart,
+                                extra_trim, extra_zoom, x_val, extra_trim_edge,
+                                y_val, extra_balance, extra_sharpen, b_val, c_val
+                            )
+                            stem = os.path.splitext(os.path.basename(item["name"]))[0]
+                            stem = re.sub(r"[^A-Za-z0-9_\-À-ỹ ]+", "_", stem).strip() or f"ANH_{idx + 1:03d}"
+                            out_name = f"{stem}.jpg"
+                            suffix = 2
+                            while out_name.lower() in used_names:
+                                out_name = f"{stem}_{suffix}.jpg"
+                                suffix += 1
+                            used_names.add(out_name.lower())
+                            zout.writestr(out_name, out_bytes)
+                            success_count += 1
+                            report_rows.append({"Tệp gốc": item["name"], "Tệp xuất": out_name, "Trạng thái": "Thành công", "Xử lý": mode})
+                        except Exception as exc:
+                            report_rows.append({"Tệp gốc": item["name"], "Tệp xuất": "", "Trạng thái": f"Lỗi: {exc}", "Xử lý": ""})
+                    report_csv = pd.DataFrame(report_rows).to_csv(index=False).encode("utf-8-sig")
+                    zout.writestr("BAO_CAO_XU_LY.csv", report_csv)
+            st.session_state["extra_image_zip_bytes_v1"] = zip_buffer.getvalue()
+            st.session_state["extra_image_zip_count_v1"] = success_count
+            st.success(f"Đã xử lý thành công {success_count}/{len(extra_images)} ảnh.")
+
+        if st.session_state.get("extra_image_zip_bytes_v1"):
+            st.download_button(
+                "⬇️ TẢI ZIP ẢNH JPG ĐÃ XỬ LÝ",
+                data=st.session_state["extra_image_zip_bytes_v1"],
+                file_name="ANH_DA_XU_LY.zip",
+                mime="application/zip",
+                use_container_width=True,
+                key="extra_image_zip_download_v1"
+            )
+    else:
+        st.info("Tải ảnh hoặc file ZIP lên để sử dụng công cụ mới. Các tab Học viên, Giáo viên và Thẻ nhỏ vẫn hoạt động độc lập như trước.")
+

@@ -27,12 +27,10 @@ st.set_page_config(
 # ==========================================
 st.markdown("""
 <style>
-    /* Thu gọn lề trên trang cho thoáng */
     .block-container {
         padding-top: 1.4rem;
         padding-bottom: 2.5rem;
     }
-    /* Banner tiêu đề chính */
     .hero-banner {
         background: linear-gradient(135deg, #0f4c81 0%, #1d70b8 100%);
         color: #ffffff;
@@ -53,7 +51,6 @@ st.markdown("""
         margin: 0.3rem 0 0 0 !important;
         font-size: 0.92rem;
     }
-    /* Làm đẹp thanh Tab */
     div[data-baseweb="tab-list"] {
         gap: 8px;
         border-bottom: 1px solid #e2e8f0;
@@ -70,14 +67,12 @@ st.markdown("""
         color: #0f4c81 !important;
         border-bottom: 2.5px solid #0f4c81 !important;
     }
-    /* Khối thông số (metric) dạng thẻ gọn */
     div[data-testid="stMetric"] {
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-radius: 10px;
         padding: 0.65rem 0.9rem;
     }
-    /* Nút bấm chính bo góc, nổi bật */
     div.stButton > button[kind="primary"] {
         border-radius: 10px;
         font-weight: 600;
@@ -94,7 +89,6 @@ st.markdown("""
         font-weight: 600;
         padding: 0.55rem 1.2rem;
     }
-    /* Chống cắt chữ checkbox & label */
     div[data-testid="stCheckbox"] label p {
         white-space: normal !important;
         line-height: 1.35 !important;
@@ -188,7 +182,7 @@ def clean_course_label(raw_val: str, default_val: str = "CE-16") -> str:
 
 
 # ==========================================
-# 2. TỰ ĐỘNG CẮT VIỀN SCAN & CROP CHUẨN KHUNG ẢNH THẺ
+# 2. TỰ ĐỘNG CẮT VIỀN SCAN, LÀM ĐẸP & CROP CHUẨN KHUNG ẢNH THẺ
 # ==========================================
 def _load_haar_cascade(filename: str):
     if not hasattr(cv2, "CascadeClassifier"):
@@ -357,6 +351,35 @@ def detect_main_scanned_card(img: np.ndarray):
     return best
 
 
+def enhance_scan_image(
+    img_bgr: np.ndarray,
+    auto_balance: bool = False,
+    sharpen: bool = False,
+    brightness: int = 0,
+    contrast: float = 1.0
+) -> np.ndarray:
+    """Làm đẹp ảnh scan nhẹ nhàng bằng OpenCV thuần (không nặng máy)."""
+    out = img_bgr
+
+    if auto_balance:
+        # Cân bằng trắng & tương phản nhẹ trên kênh L (LAB) để cứu ảnh lóa/nhạt
+        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=1.4, tileGridSize=(8, 8))
+        l = clahe.apply(l)
+        out = cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2BGR)
+
+    if abs(brightness) > 0 or abs(contrast - 1.0) > 0.01:
+        out = cv2.convertScaleAbs(out, alpha=float(contrast), beta=float(brightness))
+
+    if sharpen:
+        # Unsharp Mask nhẹ giúp mắt, tóc rõ hơn khi in thẻ nhỏ
+        blur = cv2.GaussianBlur(out, (0, 0), sigmaX=1.2)
+        out = cv2.addWeighted(out, 1.35, blur, -0.35, 0)
+
+    return out
+
+
 def auto_straighten_and_crop(
     pil_img: Image.Image,
     target_w_px=584,
@@ -366,7 +389,13 @@ def auto_straighten_and_crop(
     face_center=True,
     face_scale=2.45,
     smart_straight_only=True,
-    face_offset_x=0.0
+    face_offset_x=0.0,
+    extra_trim_border=False,
+    face_offset_y=0.0,
+    auto_balance=False,
+    sharpen=False,
+    brightness=0,
+    contrast=1.0
 ):
     work_img = pil_img.convert("RGB")
     if max(work_img.size) > MAX_IMAGE_SIDE:
@@ -398,6 +427,14 @@ def auto_straighten_and_crop(
                 mode_parts.append("cắt khung scan")
 
             img = trim_outer_scan_frame(img, max_ratio=0.10)
+
+    if extra_trim_border:
+        eh, ew = img.shape[:2]
+        px = int(ew * 0.02)
+        py = int(eh * 0.02)
+        if ew - 2 * px > 80 and eh - 2 * py > 80:
+            img = img[py:eh - py, px:ew - px]
+            mode_parts.append("gọt viền đen")
 
     ch, cw = img.shape[:2]
     target_ratio = target_w_px / float(target_h_px)
@@ -457,7 +494,9 @@ def auto_straighten_and_crop(
                 crop_w = int(crop_h * target_ratio)
 
                 x1 = int(round(face_cx - crop_w / 2.0))
-                y1 = int(round(face_cy - crop_h * 0.44))
+                # face_offset_y (%): dương = hạ mặt xuống (thêm khoảng trống trên đỉnh đầu)
+                y_anchor = 0.44 + (float(face_offset_y) / 100.0)
+                y1 = int(round(face_cy - crop_h * y_anchor))
                 x2 = x1 + crop_w
                 y2 = y1 + crop_h
 
@@ -494,6 +533,19 @@ def auto_straighten_and_crop(
 
     resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
 
+    if auto_balance or sharpen or abs(brightness) > 0 or abs(contrast - 1.0) > 0.01:
+        resized = enhance_scan_image(
+            resized,
+            auto_balance=auto_balance,
+            sharpen=sharpen,
+            brightness=brightness,
+            contrast=contrast
+        )
+        if auto_balance:
+            mode_parts.append("cân bằng sáng")
+        if sharpen:
+            mode_parts.append("tăng nét")
+
     if abs(float(face_offset_x)) > 0.001:
         shift_px = int(round((float(face_offset_x) / 100.0) * target_w_px))
         if shift_px != 0:
@@ -520,7 +572,13 @@ def cached_crop_image(
     smart_straight_only: bool,
     trim_border: bool,
     face_scale: float,
-    face_offset_x: float
+    face_offset_x: float,
+    extra_trim_border: bool = False,
+    face_offset_y: float = 0.0,
+    auto_balance: bool = False,
+    sharpen: bool = False,
+    brightness: int = 0,
+    contrast: float = 1.0
 ):
     pil = Image.open(io.BytesIO(img_bytes))
     out_pil, mode_label = auto_straighten_and_crop(
@@ -533,6 +591,12 @@ def cached_crop_image(
         face_scale=face_scale,
         smart_straight_only=smart_straight_only,
         face_offset_x=face_offset_x,
+        extra_trim_border=extra_trim_border,
+        face_offset_y=face_offset_y,
+        auto_balance=auto_balance,
+        sharpen=sharpen,
+        brightness=brightness,
+        contrast=contrast,
     )
     buf = io.BytesIO()
     out_pil.save(buf, format="JPEG", quality=92)
@@ -1047,7 +1111,7 @@ def parse_uploaded_images(uploaded_files) -> tuple:
 
 
 # ==========================================
-# 5. GIAO DIỆN STREAMLIT (2 TAB CŨ + 1 TAB THẺ NHỎ)
+# 5. GIAO DIỆN STREAMLIT (GIỮ NGUYÊN 3 TAB CŨ)
 # ==========================================
 st.markdown("""
 <div class="hero-banner">
@@ -1060,6 +1124,8 @@ with st.sidebar:
     st.header("⚙️ Cấu hình xử lý ảnh")
     if get_cached_face_cascade() is None:
         st.warning("⚠️ Không tải được bộ nhận diện khuôn mặt Haar Cascade trên server (kiểm tra `opencv-python-headless==4.10.0.84` trong `requirements.txt`).")
+
+    # ---- GIỮ NGUYÊN 100% CÁC MỤC CŨ ----
     trim_border = st.checkbox("Tự cắt viền trắng / mép scan", value=True)
     smart_straight_only = st.checkbox(
         "Chỉ nắn khi mắt nghiêng rõ (bỏ qua ảnh đã ngay)",
@@ -1078,7 +1144,55 @@ with st.sidebar:
     )
     st.caption("Căn ngang được chỉnh riêng cho từng ảnh ở phần xem trước. Mặc định 0 nên ảnh đã ngay sẽ không bị dịch.")
 
-    crop_settings = (face_scale, face_center, auto_trim, trim_border, smart_straight_only)
+    # ---- CHỈ THÊM MỚI (TÙY CHỌN TỐI ƯU ẢNH SCAN) ----
+    st.divider()
+    st.markdown("**✨ Tối ưu thêm cho ảnh scan**")
+    extra_trim_border = st.checkbox(
+        "Gọt thêm viền đen / bóng mép sau khi cắt",
+        value=False,
+        help="Gọt sâu thêm 2% mỗi cạnh để loại bỏ vạch đen mảnh hoặc bóng xám từ máy scan."
+    )
+    auto_balance = st.checkbox(
+        "Tự cân bằng sáng & tương phản nhẹ",
+        value=False,
+        help="Giúp ảnh scan bị lóa sáng hoặc nhạt màu rõ và đều hơn."
+    )
+    sharpen_img = st.checkbox(
+        "Tăng độ nét nhẹ (Unsharp Mask)",
+        value=False,
+        help="Giúp mắt, tóc và đường nét rõ hơn khi in ra thẻ."
+    )
+    face_offset_y = st.slider(
+        "Vị trí khuôn mặt dọc (lên / xuống)",
+        min_value=-10,
+        max_value=10,
+        value=0,
+        step=1,
+        key="face_offset_y_slider",
+        help="0 = mặc định. Kéo sang phải (+) để hạ mặt xuống (thêm khoảng trống trên đỉnh đầu)."
+    )
+    brightness_val = st.slider(
+        "Độ sáng thủ công",
+        min_value=-40,
+        max_value=40,
+        value=0,
+        step=2,
+        key="brightness_slider"
+    )
+    contrast_val = st.slider(
+        "Độ tương phản thủ công",
+        min_value=0.70,
+        max_value=1.40,
+        value=1.00,
+        step=0.05,
+        key="contrast_slider"
+    )
+
+    crop_settings = (
+        face_scale, face_center, auto_trim, trim_border, smart_straight_only,
+        extra_trim_border, face_offset_y, auto_balance, sharpen_img,
+        brightness_val, contrast_val
+    )
     if st.session_state.get("_last_crop_settings") != crop_settings:
         st.session_state["_last_crop_settings"] = crop_settings
         st.session_state.pop("student_docx_bytes", None)
@@ -1232,6 +1346,12 @@ with tab_hoc_vien:
                     trim_border,
                     face_scale,
                     photo_offset_x,
+                    extra_trim_border,
+                    face_offset_y,
+                    auto_balance,
+                    sharpen_img,
+                    brightness_val,
+                    contrast_val,
                 )
                 student_cards.append({
                     "name": st_name,
@@ -1455,6 +1575,12 @@ with tab_giao_vien:
                     trim_border,
                     face_scale,
                     photo_offset_x,
+                    extra_trim_border,
+                    face_offset_y,
+                    auto_balance,
+                    sharpen_img,
+                    brightness_val,
+                    contrast_val,
                 )
                 teacher_cards.append({
                     "name": g_name,
@@ -1505,6 +1631,12 @@ with tab_giao_vien:
                     trim_border,
                     face_scale,
                     photo_offset_x,
+                    extra_trim_border,
+                    face_offset_y,
+                    auto_balance,
+                    sharpen_img,
+                    brightness_val,
+                    contrast_val,
                 )
                 teacher_cards.append({
                     "name": g_name,
@@ -1757,6 +1889,12 @@ with tab_the_nho:
                     trim_border,
                     face_scale,
                     0.0,
+                    extra_trim_border,
+                    face_offset_y,
+                    auto_balance,
+                    sharpen_img,
+                    brightness_val,
+                    contrast_val,
                 )
                 small_cards.append({
                     "name": nm,

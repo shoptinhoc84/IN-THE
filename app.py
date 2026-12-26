@@ -24,11 +24,15 @@ st.set_page_config(
 
 MAX_IMAGE_SIDE = 1800
 RANK_OPTIONS = ["B", "B1", "B2", "C", "C1", "D", "D1", "D2", "E", "FC", "FE"]
+ROLE_OPTIONS = ["HỌC VIÊN", "GIÁO VIÊN"]
+SIZE_OPTIONS = ["Lớn (túi 100mm)", "Nhỏ"]
 
 if "student_uploader_key" not in st.session_state:
     st.session_state["student_uploader_key"] = 0
 if "teacher_uploader_key" not in st.session_state:
     st.session_state["teacher_uploader_key"] = 0
+if "combo_uploader_key" not in st.session_state:
+    st.session_state["combo_uploader_key"] = 0
 
 
 def reset_student_tab():
@@ -42,6 +46,13 @@ def reset_teacher_tab():
     st.session_state["teacher_uploader_key"] += 1
     st.session_state.pop("teacher_docx_bytes", None)
     st.session_state.pop("teacher_docx_name", None)
+    st.rerun()
+
+
+def reset_combo_tab():
+    st.session_state["combo_uploader_key"] += 1
+    st.session_state.pop("combo_docx_bytes", None)
+    st.session_state.pop("combo_docx_name", None)
     st.rerun()
 
 
@@ -216,16 +227,12 @@ def trim_outer_scan_frame(img: np.ndarray, max_ratio: float = 0.22) -> np.ndarra
 
 
 def detect_main_scanned_card(img: np.ndarray):
-    """
-    Bắt khung ảnh thẻ trên giấy scan bằng Canny + Adaptive Threshold + đóng cạnh dày.
-    Khắc phục triệt để trường hợp viền mảnh, bóng mờ như ảnh Thạch Chi, Chu Văn Linh, Đoàn Hữu Thiện.
-    """
+    """Bắt khung ảnh thẻ trên giấy scan bằng Canny + Adaptive Threshold + đóng cạnh dày."""
     h, w = img.shape[:2]
     img_area = float(max(w * h, 1))
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    # Kết hợp 2 cách tách biên để không bao giờ bị đứt nét khung
     edges_canny = cv2.Canny(blur, 20, 80)
     edges_adapt = cv2.adaptiveThreshold(
         blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
@@ -233,7 +240,6 @@ def detect_main_scanned_card(img: np.ndarray):
     )
     combined = cv2.bitwise_or(edges_canny, edges_adapt)
 
-    # Nối liền các cạnh bị đứt nhẹ nhưng không nối ra tận mép ngoài ảnh
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
     closed = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, kernel, iterations=2)
 
@@ -294,7 +300,6 @@ def auto_straighten_and_crop(
     img = cv2.cvtColor(np.array(work_img), cv2.COLOR_RGB2BGR)
     mode_parts = []
 
-    # 1. Nếu là ảnh scan có khung -> nắn thẳng khung + cắt gọn loại bỏ viền/chữ 'Kính...'
     if auto_trim_scan:
         found = detect_main_scanned_card(img)
         if found is not None:
@@ -322,7 +327,6 @@ def auto_straighten_and_crop(
     target_ratio = target_w_px / float(target_h_px)
     cropped = None
 
-    # 2. Căn khuôn mặt đều nhau theo tỷ lệ chuẩn ảnh thẻ
     if face_center:
         face_cascade = get_cached_face_cascade()
         eye_cascade = get_cached_eye_cascade()
@@ -399,7 +403,6 @@ def auto_straighten_and_crop(
         else:
             mode_parts.append("thiếu model mặt")
 
-    # 3. Fallback khi không nhận diện được mặt
     if cropped is None:
         if cw / float(ch) > target_ratio:
             crop_h = ch
@@ -680,8 +683,7 @@ def set_paragraph_keep_with_next(paragraph, keep_next=True, keep_together=True):
 
 
 def get_layout_params(layout_mode: str = "student"):
-    # Dung chung kich thuoc va font theo mau CE K17 LK.docx
-    # Moi the rong 9.306 cm; 2 the + khe giua = 19.00 cm.
+    # Cỡ LỚN chuẩn vừa túi nhựa 100mm: rộng 9.306 cm, cao 5.816 cm (1.228 + 4.588)
     return dict(
         top_margin=1.0,
         bottom_margin=1.0,
@@ -707,25 +709,56 @@ def get_layout_params(layout_mode: str = "student"):
     )
 
 
-def build_cards_docx(
+def get_custom_layout_params(card_w_cm: float, card_h_cm: float, gap_w_cm: float = 0.388):
+    """Tự động tính tỷ lệ ô ảnh, chữ và khung thẻ theo kích thước cm bất kỳ."""
+    base_w = 9.306
+    base_h = 5.816
+    sw = card_w_cm / base_w
+    sh = card_h_cm / base_h
+    sf = min(sw, sh)
+
+    img_cell_w = round(card_w_cm * (3.055 / base_w), 3)
+    txt_cell_w = round(card_w_cm - img_cell_w, 3)
+    head_h = round(card_h_cm * (1.228 / base_h), 3)
+    body_h = round(card_h_cm - head_h, 3)
+    pic_w = round(max(1.5, img_cell_w - 0.025), 3)
+    pic_h = round(max(2.0, body_h - 0.032), 3)
+
+    return dict(
+        top_margin=1.0,
+        bottom_margin=1.0,
+        left_margin=1.0,
+        right_margin=1.0,
+        img_cell_w=img_cell_w,
+        txt_cell_w=txt_cell_w,
+        gap_w=gap_w_cm,
+        head_h=head_h,
+        body_h=body_h,
+        pic_w=pic_w,
+        pic_h=pic_h,
+        gap_row_h=0.0,
+        header_font_pt=round(max(7.0, 10.0 * sf), 1),
+        header_bold=False,
+        role_font_pt=round(max(10.0, 15.0 * sf), 1),
+        name_font_pt=round(max(11.0, 16.0 * sf), 1),
+        course_font_pt=round(max(9.5, 13.5 * sf), 1),
+        txt_pad=dict(top=0, bottom=0, left=0, right=0),
+        img_pad=dict(top=0, bottom=0, left=0, right=0),
+        target_w_px=584,
+        target_h_px=876,
+    )
+
+
+def _append_card_group_to_doc(
+    doc,
     cards_data: list,
+    p: dict,
     course_override: str = "",
     role_title: str = "HỌC VIÊN TẬP LÁI XE",
     rank_prefix: str = "TẬP LÁI XE HẠNG:",
     default_course: str = "CE-16",
     layout_mode: str = "student"
-) -> bytes:
-    doc = docx.Document()
-    sec = doc.sections[0]
-    sec.page_width = Cm(21.0)
-    sec.page_height = Cm(29.7)
-
-    p = get_layout_params(layout_mode)
-    sec.top_margin = Cm(p["top_margin"])
-    sec.bottom_margin = Cm(p["bottom_margin"])
-    sec.left_margin = Cm(p["left_margin"])
-    sec.right_margin = Cm(p["right_margin"])
-
+):
     img_cell_w = p["img_cell_w"]
     txt_cell_w = p["txt_cell_w"]
     gap_w = p["gap_w"]
@@ -743,10 +776,6 @@ def build_cards_docx(
     card_w = img_cell_w + txt_cell_w
     b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
     b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
-
-    normal_style = doc.styles["Normal"]
-    normal_style.paragraph_format.space_before = Pt(0)
-    normal_style.paragraph_format.space_after = Pt(0)
 
     for i in range(0, len(cards_data), 2):
         table = doc.add_table(rows=2, cols=5)
@@ -788,6 +817,8 @@ def build_cards_docx(
 
             student = cards_data[item_idx]
             full_name = student["name"]
+            item_role_title = student.get("role_title") or role_title
+            item_rank_prefix = student.get("rank_prefix") or rank_prefix
             hang_text = (
                 clean_course_label(course_override, default_course)
                 if course_override.strip()
@@ -850,11 +881,11 @@ def build_cards_docx(
 
             p_t1 = c_txt.paragraphs[0]
             p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_t1.paragraph_format.space_before = Pt(2.95)
+            p_t1.paragraph_format.space_before = Pt(2.0)
             p_t1.paragraph_format.space_after = Pt(0)
             p_t1.paragraph_format.line_spacing = 1.0
             set_paragraph_keep_with_next(p_t1, keep_next=True, keep_together=True)
-            rt1 = p_t1.add_run(role_title)
+            rt1 = p_t1.add_run(item_role_title)
             rt1.font.name = "Times New Roman"
             rt1.font.size = Pt(role_font_pt)
             rt1.bold = True
@@ -872,7 +903,7 @@ def build_cards_docx(
             rt2.bold = True
             rt2.font.color.rgb = RGBColor(0, 0, 0)
 
-            hang_full = f"{rank_prefix} {hang_text}"
+            hang_full = f"{item_rank_prefix} {hang_text}"
             hang_font_pt = p["course_font_pt"]
             p_t3 = c_txt.add_paragraph()
             p_t3.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -897,6 +928,96 @@ def build_cards_docx(
             p_spacer.paragraph_format.line_spacing = 1.0
             r_sp = p_spacer.add_run()
             r_sp.font.size = Pt(2)
+
+
+def build_cards_docx(
+    cards_data: list,
+    course_override: str = "",
+    role_title: str = "HỌC VIÊN TẬP LÁI XE",
+    rank_prefix: str = "TẬP LÁI XE HẠNG:",
+    default_course: str = "CE-16",
+    layout_mode: str = "student"
+) -> bytes:
+    doc = docx.Document()
+    sec = doc.sections[0]
+    sec.page_width = Cm(21.0)
+    sec.page_height = Cm(29.7)
+
+    p = get_layout_params(layout_mode)
+    sec.top_margin = Cm(p["top_margin"])
+    sec.bottom_margin = Cm(p["bottom_margin"])
+    sec.left_margin = Cm(p["left_margin"])
+    sec.right_margin = Cm(p["right_margin"])
+
+    normal_style = doc.styles["Normal"]
+    normal_style.paragraph_format.space_before = Pt(0)
+    normal_style.paragraph_format.space_after = Pt(0)
+
+    _append_card_group_to_doc(
+        doc, cards_data, p,
+        course_override=course_override,
+        role_title=role_title,
+        rank_prefix=rank_prefix,
+        default_course=default_course,
+        layout_mode=layout_mode
+    )
+
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
+def build_combo_cards_docx(
+    large_cards: list,
+    small_cards: list,
+    large_params: dict,
+    small_params: dict,
+    page_break_between: bool = True
+) -> bytes:
+    """Xuất chung 2 cỡ thẻ Lớn & Nhỏ trong 1 file Word, tách rõ 2 nhóm bảng để không lệch cột."""
+    doc = docx.Document()
+    sec = doc.sections[0]
+    sec.page_width = Cm(21.0)
+    sec.page_height = Cm(29.7)
+    sec.top_margin = Cm(1.0)
+    sec.bottom_margin = Cm(1.0)
+    sec.left_margin = Cm(1.0)
+    sec.right_margin = Cm(1.0)
+
+    normal_style = doc.styles["Normal"]
+    normal_style.paragraph_format.space_before = Pt(0)
+    normal_style.paragraph_format.space_after = Pt(0)
+
+    if large_cards:
+        p_lbl = doc.add_paragraph()
+        p_lbl.paragraph_format.space_before = Pt(0)
+        p_lbl.paragraph_format.space_after = Pt(4)
+        rl = p_lbl.add_run(
+            f"CỠ LỚN ({large_params['img_cell_w'] + large_params['txt_cell_w']:.2f} x "
+            f"{large_params['head_h'] + large_params['body_h']:.2f} cm) — {len(large_cards)} thẻ"
+        )
+        rl.font.name = "Times New Roman"
+        rl.font.size = Pt(9.5)
+        rl.italic = True
+        rl.font.color.rgb = RGBColor(90, 90, 90)
+        _append_card_group_to_doc(doc, large_cards, large_params, layout_mode="student")
+
+    if large_cards and small_cards and page_break_between:
+        doc.add_page_break()
+
+    if small_cards:
+        p_lbl2 = doc.add_paragraph()
+        p_lbl2.paragraph_format.space_before = Pt(0)
+        p_lbl2.paragraph_format.space_after = Pt(4)
+        rs = p_lbl2.add_run(
+            f"CỠ NHỎ ({small_params['img_cell_w'] + small_params['txt_cell_w']:.2f} x "
+            f"{small_params['head_h'] + small_params['body_h']:.2f} cm) — {len(small_cards)} thẻ"
+        )
+        rs.font.name = "Times New Roman"
+        rs.font.size = Pt(9.5)
+        rs.italic = True
+        rs.font.color.rgb = RGBColor(90, 90, 90)
+        _append_card_group_to_doc(doc, small_cards, small_params, layout_mode="student")
 
     out = io.BytesIO()
     doc.save(out)
@@ -928,7 +1049,7 @@ def parse_uploaded_images(uploaded_files) -> tuple:
 
 
 # ==========================================
-# 5. GIAO DIỆN STREAMLIT (2 TAB RIÊNG)
+# 5. GIAO DIỆN STREAMLIT (3 TAB RIÊNG)
 # ==========================================
 st.title("🪪 TẠO THẺ HỌC VIÊN & GIÁO VIÊN TỰ ĐỘNG")
 st.caption("Trung tâm GDNN và SHLX Nguyễn Trình • Tự cắt viền scan, căn mặt đều & khớp sát khung Word")
@@ -955,7 +1076,6 @@ with st.sidebar:
     )
     st.caption("Căn ngang được chỉnh riêng cho từng ảnh ở phần xem trước. Mặc định 0 nên ảnh đã ngay sẽ không bị dịch.")
 
-    # Khi đổi cấu hình xử lý chung, xóa file Word cũ để tránh tải nhầm bản chưa cập nhật.
     crop_settings = (face_scale, face_center, auto_trim, trim_border, smart_straight_only)
     if st.session_state.get("_last_crop_settings") != crop_settings:
         st.session_state["_last_crop_settings"] = crop_settings
@@ -963,11 +1083,17 @@ with st.sidebar:
         st.session_state.pop("student_docx_name", None)
         st.session_state.pop("teacher_docx_bytes", None)
         st.session_state.pop("teacher_docx_name", None)
+        st.session_state.pop("combo_docx_bytes", None)
+        st.session_state.pop("combo_docx_name", None)
 
 s_layout = get_layout_params("student")
 t_layout = get_layout_params("teacher")
 
-tab_hoc_vien, tab_giao_vien = st.tabs(["🎓 Thẻ Học Viên", "🪪 Thẻ Giáo Viên"])
+tab_hoc_vien, tab_giao_vien, tab_in_chung = st.tabs([
+    "🎓 Thẻ Học Viên",
+    "🪪 Thẻ Giáo Viên",
+    "📦 In Chung (2 Cỡ Lớn & Nhỏ)"
+])
 
 # ------------------------------------------
 # TAB 1: THẺ HỌC VIÊN
@@ -1365,108 +1491,4 @@ with tab_giao_vien:
             if matched_entry:
                 matched_g += 1
                 raw_filename, raw_bytes = matched_entry
-                safe_person_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(g_name))[:60]
-                photo_offset_x = int(st.session_state.get(f"teacher_manual_offset_{safe_person_key}", 0))
-                cropped_bytes, mode_label = cached_crop_image(
-                    raw_bytes,
-                    t_layout["target_w_px"],
-                    t_layout["target_h_px"],
-                    auto_trim,
-                    face_center,
-                    smart_straight_only,
-                    trim_border,
-                    face_scale,
-                    photo_offset_x,
-                )
-                teacher_cards.append({
-                    "name": g_name,
-                    "course": g_course,
-                    "file": raw_filename,
-                    "image_bytes": cropped_bytes,
-                    "mode": mode_label,
-                    "status": "✅ Đã ghép"
-                })
-            elif not teacher_only_matched:
-                teacher_cards.append({
-                    "name": g_name,
-                    "course": g_course,
-                    "file": "—",
-                    "image_bytes": None,
-                    "mode": "—",
-                    "status": "⚠️ Thiếu ảnh"
-                })
-
-    if teacher_cards:
-        st.divider()
-        tg1, tg2, tg3 = st.columns(3)
-        tg1.metric("Tổng giáo viên", len(teacher_cards))
-        tg2.metric("Đã ghép ảnh", matched_g)
-        tg3.metric("Thiếu ảnh", len(teacher_cards) - matched_g)
-
-        st.caption("💡 Bấm trực tiếp vào ô **Hạng dạy** của từng giáo viên để chọn đúng hạng trước khi xuất file Word:")
-
-        rank_df = pd.DataFrame([
-            {
-                "STT": idx + 1,
-                "Họ và tên": c["name"],
-                "Hạng dạy": clean_course_label(c["course"], "B2"),
-                "Nguồn ảnh": c["file"],
-                "Xử lý ảnh": c["mode"],
-                "Trạng thái": c["status"]
-            }
-            for idx, c in enumerate(teacher_cards)
-        ])
-
-        edited_rank_df = st.data_editor(
-            rank_df,
-            use_container_width=True,
-            hide_index=True,
-            disabled=["STT", "Họ và tên", "Nguồn ảnh", "Xử lý ảnh", "Trạng thái"],
-            column_config={
-                "Hạng dạy": st.column_config.SelectboxColumn(
-                    "Hạng dạy",
-                    options=RANK_OPTIONS,
-                    required=True
-                )
-            },
-            key=f"teacher_rank_table_{st.session_state['teacher_uploader_key']}"
-        )
-
-        for idx in range(len(teacher_cards)):
-            teacher_cards[idx]["course"] = clean_course_label(
-                edited_rank_df.iloc[idx]["Hạng dạy"], "B2"
-            )
-
-        preview_g = [c for c in teacher_cards if c.get("image_bytes")][:6]
-        if preview_g:
-            cols = st.columns(len(preview_g))
-            for col, item in zip(cols, preview_g):
-                with col:
-                    st.image(
-                        item["image_bytes"],
-                        caption=f"{item['name']} • Hạng {item['course']}",
-                        use_container_width=True
-                    )
-
-        g_out_name = "PHU_HIEU_GIAO_VIEN_TONG_HOP.docx"
-        if st.button("🛠️ TẠO FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_teacher_docx"):
-            with st.spinner("Đang dựng file Word phù hiệu giáo viên..."):
-                st.session_state["teacher_docx_bytes"] = build_cards_docx(
-                    teacher_cards,
-                    course_override="",
-                    role_title="GIÁO VIÊN DẠY LÁI XE",
-                    rank_prefix=teacher_rank_prefix.strip() or "DẠY LÁI XE HẠNG:",
-                    default_course="B2",
-                    layout_mode="teacher"
-                )
-                st.session_state["teacher_docx_name"] = g_out_name
-
-        if st.session_state.get("teacher_docx_bytes"):
-            st.download_button(
-                label="📥 TẢI FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)",
-                data=st.session_state["teacher_docx_bytes"],
-                file_name=st.session_state.get("teacher_docx_name", g_out_name),
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True,
-                key="dl_teacher_docx"
-            )
+                safe_person_key = re

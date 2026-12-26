@@ -1205,11 +1205,12 @@ with st.sidebar:
 s_layout = get_layout_params("student")
 t_layout = get_layout_params("teacher")
 
-tab_hoc_vien, tab_giao_vien, tab_the_nho, tab_cong_cu_anh = st.tabs([
+tab_hoc_vien, tab_giao_vien, tab_the_nho, tab_cong_cu_anh, tab_danh_gia_anh = st.tabs([
     "🎓 Thẻ Học Viên (Lớn)",
     "🪪 Thẻ Giáo Viên (Lớn)",
     "🔹 In Thẻ Nhỏ",
-    "🧰 Công cụ ảnh bổ sung"
+    "🧰 Công cụ ảnh bổ sung",
+    "🔎 Đánh giá & duyệt ảnh"
 ])
 
 # ------------------------------------------
@@ -2133,3 +2134,285 @@ with tab_cong_cu_anh:
     else:
         st.info("Tải ảnh hoặc file ZIP lên để sử dụng công cụ mới. Các tab Học viên, Giáo viên và Thẻ nhỏ vẫn hoạt động độc lập như trước.")
 
+
+
+# ------------------------------------------------------------------
+# TAB 5 (MỚI): ĐÁNH GIÁ - ĐỀ XUẤT - DUYỆT THỦ CÔNG TỪNG ẢNH
+# Tab này chỉ đọc ảnh gốc để đánh giá. Không tự chỉnh sửa ảnh.
+# Mọi thay đổi chỉ xảy ra sau khi người dùng chủ động bấm áp dụng.
+# ------------------------------------------------------------------
+def review_assess_image(image_bytes):
+    """Đo chỉ số ảnh và đưa khuyến nghị tham khảo; tuyệt đối không sửa ảnh."""
+    with Image.open(io.BytesIO(image_bytes)) as pil:
+        rgb = pil.convert("RGB")
+        arr = np.array(rgb)
+    bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    brightness = float(np.mean(gray))
+    contrast = float(np.std(gray))
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+    dark_border_pct = float(np.mean(border < 65) * 100.0)
+
+    face_count = 0
+    face_box = None
+    eye_angle = None
+    try:
+        cascade = get_cached_face_cascade()
+        if cascade is not None:
+            small = gray if max(h, w) <= 1400 else cv2.resize(gray, (int(w*1400/max(h,w)), int(h*1400/max(h,w))))
+            faces = cascade.detectMultiScale(small, scaleFactor=1.08, minNeighbors=4,
+                                             minSize=(max(30, int(small.shape[1]*0.08)), max(30, int(small.shape[0]*0.08)))
+            )
+            face_count = len(faces)
+            if face_count:
+                fx, fy, fw, fh = max(faces, key=lambda f: f[2]*f[3])
+                scale_x, scale_y = w / small.shape[1], h / small.shape[0]
+                face_box = (int(fx*scale_x), int(fy*scale_y), int(fw*scale_x), int(fh*scale_y))
+                eye_cascade = get_cached_eye_cascade()
+                if eye_cascade is not None:
+                    roi = small[fy:fy+int(fh*0.68), fx:fx+fw]
+                    eyes = eye_cascade.detectMultiScale(roi, scaleFactor=1.1, minNeighbors=5)
+                    if len(eyes) >= 2:
+                        eyes = sorted(eyes, key=lambda e:e[2]*e[3], reverse=True)[:2]
+                        e1,e2 = sorted(eyes, key=lambda e:e[0])
+                        dx=(e2[0]+e2[2]/2)-(e1[0]+e1[2]/2)
+                        dy=(e2[1]+e2[3]/2)-(e1[1]+e1[3]/2)
+                        if dx > 1:
+                            eye_angle=float(np.degrees(np.arctan2(dy,dx)))
+    except Exception:
+        pass
+
+    face_top_gap_pct = None
+    face_center_offset_pct = None
+    if face_box is not None:
+        fx0, fy0, fw0, fh0 = face_box
+        face_top_gap_pct = float(fy0 / max(h, 1) * 100.0)
+        face_center_offset_pct = float(((fx0 + fw0/2.0) - w/2.0) / max(w, 1) * 100.0)
+
+    suggestions=[]
+    if brightness < 85:
+        suggestions.append("Ảnh có vẻ thiếu sáng: cân nhắc tăng sáng nhẹ, xem lại vùng da để tránh cháy sáng.")
+    elif brightness > 205:
+        suggestions.append("Ảnh có vẻ quá sáng: cân nhắc giảm sáng; kiểm tra vùng trán và nền trắng.")
+    else:
+        suggestions.append("Độ sáng trung bình đang trong vùng tham khảo; chưa cần chỉnh nếu nhìn thực tế đã ổn.")
+    if contrast < 35:
+        suggestions.append("Tương phản thấp: có thể tăng tương phản rất nhẹ nếu ảnh bị nhạt.")
+    elif contrast > 85:
+        suggestions.append("Tương phản khá cao: tránh tăng thêm vì có thể làm gắt vùng sáng/tối.")
+    if sharpness < 35:
+        suggestions.append("Độ nét đo được thấp: kiểm tra phóng to trước; không nên cố tăng nét mạnh.")
+    else:
+        suggestions.append("Độ nét đo được tương đối ổn theo chỉ số Laplacian.")
+    if dark_border_pct > 8:
+        suggestions.append("Có dấu hiệu viền tối ở mép ảnh: kiểm tra bằng mắt trước khi quyết định cắt viền.")
+    if face_count == 0:
+        suggestions.append("Chưa phát hiện khuôn mặt tự động: cần tự kiểm tra, không tự căn mặt.")
+    elif face_count > 1:
+        suggestions.append(f"Phát hiện {face_count} khuôn mặt: cần xác nhận đúng người trước khi căn/cắt.")
+    else:
+        suggestions.append("Phát hiện một khuôn mặt; vẫn cần kiểm tra vị trí đỉnh đầu và vai bằng mắt.")
+        if face_top_gap_pct is not None:
+            if face_top_gap_pct < 3:
+                suggestions.append(f"Khuôn mặt bắt đầu cách mép trên khoảng {face_top_gap_pct:.1f}% chiều cao ảnh: kiểm tra nguy cơ sát/cụt đỉnh đầu.")
+            elif face_top_gap_pct > 20:
+                suggestions.append(f"Khoảng từ mép trên đến vùng mặt khoảng {face_top_gap_pct:.1f}% chiều cao ảnh: kiểm tra xem đầu có quá thấp/nhỏ không.")
+            else:
+                suggestions.append(f"Vị trí vùng mặt cách mép trên khoảng {face_top_gap_pct:.1f}% chiều cao ảnh.")
+        if face_center_offset_pct is not None and abs(face_center_offset_pct) > 5:
+            side = "phải" if face_center_offset_pct > 0 else "trái"
+            suggestions.append(f"Tâm khuôn mặt lệch về {side} khoảng {abs(face_center_offset_pct):.1f}% chiều rộng ảnh; chỉ căn nếu nhìn thấy lệch thật.")
+    if eye_angle is not None and abs(eye_angle) >= 1.5:
+        suggestions.append(f"Hai mắt có chênh góc khoảng {eye_angle:+.1f}°: chỉ nắn nếu quan sát thấy ảnh thật sự nghiêng.")
+    elif eye_angle is not None:
+        suggestions.append("Đường mắt gần ngang theo nhận diện; không có lý do tự động để nắn nghiêng.")
+
+    return {
+        "width":w,"height":h,"brightness":brightness,"contrast":contrast,
+        "sharpness":sharpness,"dark_border_pct":dark_border_pct,
+        "face_count":face_count,"eye_angle":eye_angle,"face_box":face_box,
+        "face_top_gap_pct":face_top_gap_pct,"face_center_offset_pct":face_center_offset_pct,
+        "suggestions":suggestions
+    }
+
+
+def review_apply_manual(image_bytes, do_crop, crop_trim, crop_face, crop_eyes,
+                        crop_smart, crop_zoom, crop_x, crop_y,
+                        rotate_deg, brightness, contrast, sharpen):
+    """Chỉ áp dụng đúng các thao tác người dùng đã chọn và bấm xác nhận."""
+    if (not do_crop and abs(float(rotate_deg)) < 0.05 and brightness == 0
+            and abs(float(contrast)-1.0) <= 0.001 and not sharpen):
+        return image_bytes, "Giữ nguyên ảnh gốc – không có thao tác chỉnh sửa được chọn"
+    with Image.open(io.BytesIO(image_bytes)) as src:
+        pil=src.convert("RGB")
+    mode=[]
+    if do_crop:
+        pil, crop_label = auto_straighten_and_crop(
+            pil, target_w_px=584, target_h_px=876,
+            auto_trim_scan=crop_trim,
+            auto_straighten_eyes=crop_eyes,
+            face_center=crop_face,
+            face_scale=crop_zoom,
+            smart_straight_only=crop_smart,
+            face_offset_x=crop_x,
+            extra_trim_border=False,
+            face_offset_y=crop_y,
+            auto_balance=False, sharpen=False, brightness=0, contrast=1.0
+        )
+        mode.append("Cắt/căn 4:6: "+(crop_label or "đã thực hiện"))
+    arr=cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+    if abs(float(rotate_deg)) >= 0.05:
+        arr=rotate_image_white_bg(arr, float(rotate_deg))
+        mode.append(f"Xoay thủ công {rotate_deg:+.1f}°")
+    if brightness != 0 or abs(float(contrast)-1.0)>0.001:
+        arr=cv2.convertScaleAbs(arr, alpha=float(contrast), beta=int(brightness))
+        mode.append(f"Sáng {brightness:+d}, tương phản {contrast:.2f}")
+    if sharpen:
+        blur=cv2.GaussianBlur(arr,(0,0),sigmaX=1.0)
+        arr=cv2.addWeighted(arr,1.22,blur,-0.22,0)
+        mode.append("Tăng nét nhẹ")
+    out=Image.fromarray(cv2.cvtColor(arr,cv2.COLOR_BGR2RGB))
+    buf=io.BytesIO(); out.save(buf,format="JPEG",quality=94)
+    return buf.getvalue(), ("; ".join(mode) if mode else "Không có thay đổi")
+
+
+with tab_danh_gia_anh:
+    st.subheader("Đánh giá và duyệt từng ảnh – bạn quyết định mọi thay đổi")
+    st.info("Chế độ an toàn: hệ thống chỉ đo/đánh giá và đưa khuyến nghị. Không tự sửa ảnh. Ảnh gốc luôn được giữ riêng; chỉ thay đổi khi bạn bấm ‘Áp dụng chỉnh sửa cho ảnh này’. ")
+    review_uploads=st.file_uploader(
+        "Tải ảnh hoặc ZIP cần đánh giá",
+        type=["jpg","jpeg","png","webp","zip"],
+        accept_multiple_files=True,
+        key="review_uploads_v2"
+    )
+    review_items, review_read_errors=collect_extra_images(review_uploads)
+    if review_read_errors:
+        with st.expander(f"Tệp không đọc được ({len(review_read_errors)})"):
+            for msg in review_read_errors: st.write("- "+msg)
+
+    if review_items:
+        st.session_state.setdefault("review_originals_v2", {})
+        st.session_state.setdefault("review_edits_v2", {})
+        st.session_state.setdefault("review_approved_v2", set())
+        review_ids=[]
+        for i,item in enumerate(review_items):
+            rid=f"{i}_{abs(hash(item['bytes']))}"
+            review_ids.append(rid)
+            st.session_state["review_originals_v2"][rid]=item["bytes"]
+        review_labels=[f"{i+1:03d} · {item['name']}" for i,item in enumerate(review_items)]
+        selected_review=st.selectbox("Chọn từng ảnh để đánh giá",review_labels,key="review_selected_v2")
+        review_idx=review_labels.index(selected_review)
+        review_item=review_items[review_idx]
+        review_id=review_ids[review_idx]
+        original=st.session_state["review_originals_v2"][review_id]
+        current=st.session_state["review_edits_v2"].get(review_id,original)
+        try:
+            assessment=review_assess_image(original)
+            st.markdown("#### Kết quả đánh giá ảnh gốc")
+            m1,m2,m3,m4=st.columns(4)
+            m1.metric("Kích thước",f"{assessment['width']} × {assessment['height']}")
+            m2.metric("Độ sáng",f"{assessment['brightness']:.0f}/255")
+            m3.metric("Độ nét",f"{assessment['sharpness']:.0f}")
+            m4.metric("Khuôn mặt",str(assessment['face_count']))
+            m5,m6,m7=st.columns(3)
+            m5.metric("Tương phản",f"{assessment['contrast']:.1f}")
+            m6.metric("Viền tối",f"{assessment['dark_border_pct']:.1f}%")
+            m7.metric("Khoảng đỉnh đầu", "Chưa rõ" if assessment["face_top_gap_pct"] is None else f"{assessment['face_top_gap_pct']:.1f}%")
+            with st.expander("📋 Khuyến nghị – chỉ tham khảo, không tự áp dụng",expanded=True):
+                for tip in assessment["suggestions"]: st.write("• "+tip)
+                if assessment["eye_angle"] is not None:
+                    st.caption(f"Góc đường mắt máy nhận diện: {assessment['eye_angle']:+.1f}° (cần kiểm tra bằng mắt).")
+
+            left,right=st.columns(2)
+            with left:
+                st.markdown("**Ảnh gốc (không thay đổi)**")
+                st.image(original,use_container_width=True)
+            with right:
+                st.markdown("**Bản hiện tại**")
+                st.image(current,use_container_width=True)
+                st.caption("Đang hiển thị ảnh gốc" if current==original else "Đang hiển thị bản chỉnh đã lưu")
+
+            with st.expander("🛠️ Chọn thao tác cho RIÊNG ảnh này",expanded=True):
+                do_crop=st.checkbox("Tôi muốn cắt/căn ảnh về khung 4:6",value=False,key=f"rv_crop_{review_id}")
+                rc1,rc2,rc3=st.columns(3)
+                with rc1:
+                    crop_trim=st.checkbox("Tự cắt viền scan",value=False,key=f"rv_trim_{review_id}",disabled=not do_crop)
+                    crop_face=st.checkbox("Tự căn khuôn mặt",value=False,key=f"rv_face_{review_id}",disabled=not do_crop)
+                with rc2:
+                    crop_eyes=st.checkbox("Nắn theo hai mắt",value=False,key=f"rv_eyes_{review_id}",disabled=not do_crop)
+                    crop_smart=st.checkbox("Chỉ nắn khi nghiêng rõ",value=True,key=f"rv_smart_{review_id}",disabled=not do_crop)
+                with rc3:
+                    crop_zoom=st.slider("Zoom mặt",1.60,3.40,2.45,0.05,key=f"rv_zoom_{review_id}",disabled=not do_crop)
+                    crop_x=st.slider("Căn ngang (%)",-15,15,0,1,key=f"rv_x_{review_id}",disabled=not do_crop)
+                    crop_y=st.slider("Căn dọc (%)",-10,10,0,1,key=f"rv_y_{review_id}",disabled=not do_crop)
+                st.caption("Nếu không chọn cắt/căn 4:6, ảnh giữ nguyên kích thước gốc; chỉ áp dụng các chỉnh sửa bên dưới.")
+                r1,r2,r3=st.columns(3)
+                with r1: rotate_deg=st.slider("Xoay thủ công (độ)",-10.0,10.0,0.0,0.5,key=f"rv_rot_{review_id}")
+                with r2: manual_bright=st.slider("Độ sáng",-50,50,0,1,key=f"rv_bri_{review_id}")
+                with r3: manual_contrast=st.slider("Tương phản",0.60,1.50,1.00,0.05,key=f"rv_con_{review_id}")
+                manual_sharpen=st.checkbox("Tăng nét nhẹ (chỉ khi thật sự cần)",value=False,key=f"rv_sharp_{review_id}")
+                if st.button("ÁP DỤNG CHỈNH SỬA CHO ẢNH NÀY",type="primary",use_container_width=True,key=f"rv_apply_{review_id}"):
+                    try:
+                        edited,edit_note=review_apply_manual(
+                            original,do_crop,crop_trim,crop_face,crop_eyes,crop_smart,
+                            crop_zoom,crop_x,crop_y,rotate_deg,manual_bright,
+                            manual_contrast,manual_sharpen
+                        )
+                        st.session_state["review_edits_v2"][review_id]=edited
+                        st.session_state[f"review_note_{review_id}"]=edit_note
+                        st.success("Đã tạo bản chỉnh riêng. Ảnh gốc vẫn được giữ nguyên.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Không thể áp dụng chỉnh sửa: {exc}")
+
+            if current!=original:
+                st.caption("Thao tác đã áp dụng: "+st.session_state.get(f"review_note_{review_id}","Bản chỉnh thủ công"))
+            act1,act2=st.columns(2)
+            with act1:
+                if st.button("↩️ Khôi phục ảnh gốc này",use_container_width=True,key=f"rv_restore_{review_id}"):
+                    st.session_state["review_edits_v2"].pop(review_id,None)
+                    st.session_state["review_approved_v2"].discard(review_id)
+                    st.session_state.pop(f"review_note_{review_id}",None)
+                    st.rerun()
+            with act2:
+                approved_now=review_id in st.session_state["review_approved_v2"]
+                if st.button("☑️ Duyệt ảnh này" if not approved_now else "✓ Đã duyệt – bỏ duyệt",use_container_width=True,key=f"rv_approve_{review_id}"):
+                    if approved_now: st.session_state["review_approved_v2"].discard(review_id)
+                    else: st.session_state["review_approved_v2"].add(review_id)
+                    st.rerun()
+            st.divider()
+            approved_count=sum(1 for rid in review_ids if rid in st.session_state["review_approved_v2"])
+            edited_count=sum(1 for rid in review_ids if rid in st.session_state["review_edits_v2"])
+            review_export_signature=(
+                tuple(sorted(rid for rid in review_ids if rid in st.session_state["review_approved_v2"])),
+                tuple((rid, hash(st.session_state["review_edits_v2"].get(rid,b""))) for rid in review_ids)
+            )
+            if st.session_state.get("_review_export_signature_v2") != review_export_signature:
+                st.session_state.pop("review_zip_v2",None)
+                st.session_state["_review_export_signature_v2"] = review_export_signature
+            q1,q2,q3=st.columns(3)
+            q1.metric("Tổng ảnh",len(review_items)); q2.metric("Đã chỉnh",edited_count); q3.metric("Đã duyệt",approved_count)
+            if st.button("📦 ĐÓNG GÓI CÁC ẢNH ĐÃ DUYỆT",type="primary",use_container_width=True,key="rv_export_zip_v2",disabled=approved_count==0):
+                zbuf=io.BytesIO(); used=set(); rows=[]
+                with zipfile.ZipFile(zbuf,"w",compression=zipfile.ZIP_DEFLATED) as zf:
+                    for idx,item in enumerate(review_items):
+                        rid=review_ids[idx]
+                        if rid not in st.session_state["review_approved_v2"]: continue
+                        data=st.session_state["review_edits_v2"].get(rid,st.session_state["review_originals_v2"][rid])
+                        stem=os.path.splitext(os.path.basename(item["name"]))[0]
+                        stem=re.sub(r"[^A-Za-z0-9_\-À-ỹ ]+","_",stem).strip() or f"ANH_{idx+1:03d}"
+                        out_name=stem+".jpg"; n=2
+                        while out_name.lower() in used: out_name=f"{stem}_{n}.jpg"; n+=1
+                        used.add(out_name.lower()); zf.writestr(out_name,data)
+                        rows.append({"Ảnh gốc":item["name"],"Ảnh xuất":out_name,"Trạng thái":"Đã duyệt","Bản xuất":"Đã chỉnh" if rid in st.session_state["review_edits_v2"] else "Giữ nguyên ảnh gốc"})
+                    zf.writestr("BAO_CAO_DUYET_ANH.csv",pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig"))
+                st.session_state["review_zip_v2"]=zbuf.getvalue()
+                st.success(f"Đã đóng gói {approved_count} ảnh được duyệt.")
+            if st.session_state.get("review_zip_v2"):
+                st.download_button("⬇️ TẢI ZIP ẢNH ĐÃ DUYỆT",data=st.session_state["review_zip_v2"],file_name="ANH_DA_DUYET.zip",mime="application/zip",use_container_width=True,key="rv_download_zip_v2")
+        except Exception as exc:
+            st.error(f"Không thể đánh giá ảnh này: {exc}")
+    else:
+        st.info("Tải ảnh lên để bắt đầu. Mỗi ảnh sẽ được đánh giá riêng; không có thao tác chỉnh sửa tự động.")

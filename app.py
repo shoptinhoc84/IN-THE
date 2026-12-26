@@ -22,6 +22,86 @@ st.set_page_config(
     layout="wide"
 )
 
+# ==========================================
+# GIAO DIỆN CSS TỐI ƯU & HIỆN ĐẠI
+# ==========================================
+st.markdown("""
+<style>
+    /* Thu gọn lề trên trang cho thoáng */
+    .block-container {
+        padding-top: 1.4rem;
+        padding-bottom: 2.5rem;
+    }
+    /* Banner tiêu đề chính */
+    .hero-banner {
+        background: linear-gradient(135deg, #0f4c81 0%, #1d70b8 100%);
+        color: #ffffff;
+        padding: 1.15rem 1.5rem;
+        border-radius: 14px;
+        margin-bottom: 1.1rem;
+        box-shadow: 0 4px 14px rgba(15, 76, 129, 0.16);
+    }
+    .hero-banner h1 {
+        color: #ffffff !important;
+        font-size: 1.65rem !important;
+        margin: 0 !important;
+        font-weight: 700 !important;
+        letter-spacing: 0.3px;
+    }
+    .hero-banner p {
+        color: #e6f0fa !important;
+        margin: 0.3rem 0 0 0 !important;
+        font-size: 0.92rem;
+    }
+    /* Làm đẹp thanh Tab */
+    div[data-baseweb="tab-list"] {
+        gap: 8px;
+        border-bottom: 1px solid #e2e8f0;
+        padding-bottom: 4px;
+    }
+    button[data-baseweb="tab"] {
+        border-radius: 8px 8px 0 0;
+        padding: 0.45rem 1rem !important;
+        font-weight: 600 !important;
+        font-size: 0.95rem !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"] {
+        background-color: #eff6ff !important;
+        color: #0f4c81 !important;
+        border-bottom: 2.5px solid #0f4c81 !important;
+    }
+    /* Khối thông số (metric) dạng thẻ gọn */
+    div[data-testid="stMetric"] {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 0.65rem 0.9rem;
+    }
+    /* Nút bấm chính bo góc, nổi bật */
+    div.stButton > button[kind="primary"] {
+        border-radius: 10px;
+        font-weight: 600;
+        padding: 0.55rem 1.2rem;
+        background-color: #0f4c81;
+        border-color: #0f4c81;
+    }
+    div.stButton > button[kind="primary"]:hover {
+        background-color: #165d9c;
+        border-color: #165d9c;
+    }
+    div.stDownloadButton > button {
+        border-radius: 10px;
+        font-weight: 600;
+        padding: 0.55rem 1.2rem;
+    }
+    /* Chống cắt chữ checkbox & label */
+    div[data-testid="stCheckbox"] label p {
+        white-space: normal !important;
+        line-height: 1.35 !important;
+    }
+</style>
+""", unsafe_allow_html=True)
+
 MAX_IMAGE_SIDE = 1800
 RANK_OPTIONS = ["B", "B1", "B2", "C", "C1", "D", "D1", "D2", "E", "FC", "FE"]
 ROLE_OPTIONS = ["HỌC VIÊN", "GIÁO VIÊN"]
@@ -969,8 +1049,12 @@ def parse_uploaded_images(uploaded_files) -> tuple:
 # ==========================================
 # 5. GIAO DIỆN STREAMLIT (2 TAB CŨ + 1 TAB THẺ NHỎ)
 # ==========================================
-st.title("🪪 TẠO THẺ HỌC VIÊN & GIÁO VIÊN TỰ ĐỘNG")
-st.caption("Trung tâm GDNN và SHLX Nguyễn Trình • Tự cắt viền scan, căn mặt đều & khớp sát khung Word")
+st.markdown("""
+<div class="hero-banner">
+    <h1>🪪 TẠO THẺ HỌC VIÊN &amp; GIÁO VIÊN TỰ ĐỘNG</h1>
+    <p>Trung tâm GDNN và SHLX Nguyễn Trình • Tự cắt viền scan, căn mặt đều &amp; xuất file Word chuẩn khung in</p>
+</div>
+""", unsafe_allow_html=True)
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý ảnh")
@@ -1008,9 +1092,9 @@ s_layout = get_layout_params("student")
 t_layout = get_layout_params("teacher")
 
 tab_hoc_vien, tab_giao_vien, tab_the_nho = st.tabs([
-    "🎓 Thẻ Học Viên",
-    "🪪 Thẻ Giáo Viên",
-    "🪪 In Thẻ Nhỏ"
+    "🎓 Thẻ Học Viên (Lớn)",
+    "🪪 Thẻ Giáo Viên (Lớn)",
+    "🔹 In Thẻ Nhỏ"
 ])
 
 # ------------------------------------------
@@ -1526,13 +1610,12 @@ with tab_the_nho:
     with c_sm_h2:
         st.button("🔄 Làm mới tab Thẻ nhỏ", on_click=reset_small_tab, use_container_width=True)
 
-    sz1, sz2, sz3 = st.columns([1, 1, 1.5])
+    sz1, sz2 = st.columns(2)
     with sz1:
         small_w_cm = st.number_input("Rộng thẻ nhỏ (cm)", min_value=6.5, max_value=9.2, value=8.60, step=0.05, format="%.2f", key="small_w_cm")
     with sz2:
         small_h_cm = st.number_input("Cao thẻ nhỏ (cm)", min_value=4.5, max_value=6.2, value=5.40, step=0.05, format="%.2f", key="small_h_cm")
-    with sz3:
-        small_only_matched = st.checkbox("Chỉ xuất người đã có ảnh", value=False, key="small_only_matched")
+    small_only_matched = st.checkbox("Chỉ xuất người đã có ảnh", value=False, key="small_only_matched")
 
     small_params = get_small_layout_params(small_w_cm, small_h_cm)
 

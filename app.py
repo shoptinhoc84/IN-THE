@@ -1491,4 +1491,257 @@ with tab_giao_vien:
             if matched_entry:
                 matched_g += 1
                 raw_filename, raw_bytes = matched_entry
-                safe_person_key = re
+                safe_person_key = re.sub(r"[^A-Z0-9]+", "_", normalize_name(g_name))[:60]
+                photo_offset_x = int(st.session_state.get(f"teacher_manual_offset_{safe_person_key}", 0))
+                cropped_bytes, mode_label = cached_crop_image(
+                    raw_bytes,
+                    t_layout["target_w_px"],
+                    t_layout["target_h_px"],
+                    auto_trim,
+                    face_center,
+                    smart_straight_only,
+                    trim_border,
+                    face_scale,
+                    photo_offset_x,
+                )
+                teacher_cards.append({
+                    "name": g_name,
+                    "course": g_course,
+                    "file": raw_filename,
+                    "image_bytes": cropped_bytes,
+                    "mode": mode_label,
+                    "status": "✅ Đã ghép"
+                })
+            elif not teacher_only_matched:
+                teacher_cards.append({
+                    "name": g_name,
+                    "course": g_course,
+                    "file": "—",
+                    "image_bytes": None,
+                    "mode": "—",
+                    "status": "⚠️ Thiếu ảnh"
+                })
+
+    if teacher_cards:
+        st.divider()
+        tg1, tg2, tg3 = st.columns(3)
+        tg1.metric("Tổng giáo viên", len(teacher_cards))
+        tg2.metric("Đã ghép ảnh", matched_g)
+        tg3.metric("Thiếu ảnh", len(teacher_cards) - matched_g)
+
+        st.caption("💡 Bấm trực tiếp vào ô **Hạng dạy** của từng giáo viên để chọn đúng hạng trước khi xuất file Word:")
+
+        rank_df = pd.DataFrame([
+            {
+                "STT": idx + 1,
+                "Họ và tên": c["name"],
+                "Hạng dạy": clean_course_label(c["course"], "B2"),
+                "Nguồn ảnh": c["file"],
+                "Xử lý ảnh": c["mode"],
+                "Trạng thái": c["status"]
+            }
+            for idx, c in enumerate(teacher_cards)
+        ])
+
+        edited_rank_df = st.data_editor(
+            rank_df,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["STT", "Họ và tên", "Nguồn ảnh", "Xử lý ảnh", "Trạng thái"],
+            column_config={
+                "Hạng dạy": st.column_config.SelectboxColumn(
+                    "Hạng dạy",
+                    options=RANK_OPTIONS,
+                    required=True
+                )
+            },
+            key=f"teacher_rank_table_{st.session_state['teacher_uploader_key']}"
+        )
+
+        for idx in range(len(teacher_cards)):
+            teacher_cards[idx]["course"] = clean_course_label(
+                edited_rank_df.iloc[idx]["Hạng dạy"], "B2"
+            )
+
+        preview_g = [c for c in teacher_cards if c.get("image_bytes")][:6]
+        if preview_g:
+            cols = st.columns(len(preview_g))
+            for col, item in zip(cols, preview_g):
+                with col:
+                    st.image(
+                        item["image_bytes"],
+                        caption=f"{item['name']} • Hạng {item['course']}",
+                        use_container_width=True
+                    )
+
+        g_out_name = "PHU_HIEU_GIAO_VIEN_TONG_HOP.docx"
+        if st.button("🛠️ TẠO FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)", type="primary", use_container_width=True, key="btn_teacher_docx"):
+            with st.spinner("Đang dựng file Word phù hiệu giáo viên..."):
+                st.session_state["teacher_docx_bytes"] = build_cards_docx(
+                    teacher_cards,
+                    course_override="",
+                    role_title="GIÁO VIÊN DẠY LÁI XE",
+                    rank_prefix=teacher_rank_prefix.strip() or "DẠY LÁI XE HẠNG:",
+                    default_course="B2",
+                    layout_mode="teacher"
+                )
+                st.session_state["teacher_docx_name"] = g_out_name
+
+        if st.session_state.get("teacher_docx_bytes"):
+            st.download_button(
+                label="📥 TẢI FILE WORD PHÙ HIỆU GIÁO VIÊN (.DOCX)",
+                data=st.session_state["teacher_docx_bytes"],
+                file_name=st.session_state.get("teacher_docx_name", g_out_name),
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                use_container_width=True,
+                key="dl_teacher_docx"
+            )
+
+# ------------------------------------------
+# TAB 3: IN CHUNG (2 CỠ LỚN & NHỎ)
+# ------------------------------------------
+with tab_in_chung:
+    c_cb1, c_cb2 = st.columns([4, 1])
+    with c_cb1:
+        st.subheader("In chung Học viên & Giáo viên — 2 cỡ thẻ Lớn & Nhỏ")
+        st.caption("Tùy chỉnh vừa túi nhựa 100mm và túi nhựa nhỏ ngay trên 1 file Word")
+    with c_cb2:
+        if st.button("🔄 Làm mới tab In Chung", use_container_width=True, key="btn_reset_combo"):
+            reset_combo_tab()
+
+    st.markdown("**1️⃣ Kích thước 2 loại thẻ (cm)**")
+    sz1, sz2, sz3, sz4 = st.columns(4)
+    with sz1:
+        large_w_cm = st.number_input("Rộng thẻ LỚN (cm)", min_value=8.0, max_value=9.6, value=9.31, step=0.05, format="%.2f", key="combo_large_w")
+    with sz2:
+        large_h_cm = st.number_input("Cao thẻ LỚN (cm)", min_value=5.0, max_value=6.8, value=5.82, step=0.05, format="%.2f", key="combo_large_h")
+    with sz3:
+        small_w_cm = st.number_input("Rộng thẻ NHỎ (cm)", min_value=6.8, max_value=9.2, value=8.60, step=0.05, format="%.2f", key="combo_small_w")
+    with sz4:
+        small_h_cm = st.number_input("Cao thẻ NHỎ (cm)", min_value=4.5, max_value=6.2, value=5.40, step=0.05, format="%.2f", key="combo_small_h")
+
+    large_params = get_custom_layout_params(large_w_cm, large_h_cm, gap_w_cm=0.388)
+    small_params = get_custom_layout_params(small_w_cm, small_h_cm, gap_w_cm=0.388)
+
+    opt_c1, opt_c2, opt_c3 = st.columns(3)
+    with opt_c1:
+        combo_export_mode = st.selectbox(
+            "Chế độ xuất cỡ thẻ:",
+            [
+                "Theo cột 'Cỡ thẻ' của từng người",
+                "Xuất tất cả cỡ LỚN",
+                "Xuất tất cả cỡ NHỎ",
+                "Nhân đôi: Mỗi người 1 LỚN + 1 NHỎ"
+            ],
+            key="combo_export_mode"
+        )
+    with opt_c2:
+        combo_page_break = st.checkbox("Ngắt trang giữa nhóm Lớn và nhóm Nhỏ", value=True, key="combo_page_break")
+    with opt_c3:
+        combo_only_matched = st.checkbox("Chỉ xuất người đã có ảnh", value=False, key="combo_only_matched")
+
+    st.markdown("**2️⃣ Nhập danh sách & tải ảnh**")
+    c_u1, c_u2 = st.columns([2.2, 1])
+    with c_u1:
+        default_combo_df = pd.DataFrame([
+            {"Họ và tên": "NGUYỄN VĂN A", "Đối tượng": "HỌC VIÊN", "Hạng/Khóa": "CE-16", "Cỡ thẻ": "Lớn (túi 100mm)"},
+            {"Họ và tên": "TRẦN VĂN B", "Đối tượng": "HỌC VIÊN", "Hạng/Khóa": "B01-K19", "Cỡ thẻ": "Nhỏ"},
+            {"Họ và tên": "MAI DUY NHÂN", "Đối tượng": "GIÁO VIÊN", "Hạng/Khóa": "C1", "Cỡ thẻ": "Lớn (túi 100mm)"},
+            {"Họ và tên": "TRẦN ANH TÚ", "Đối tượng": "GIÁO VIÊN", "Hạng/Khóa": "D2", "Cỡ thẻ": "Nhỏ"},
+        ])
+        edited_combo = st.data_editor(
+            default_combo_df,
+            num_rows="dynamic",
+            use_container_width=True,
+            column_config={
+                "Họ và tên": st.column_config.TextColumn("Họ và tên"),
+                "Đối tượng": st.column_config.SelectboxColumn("Đối tượng", options=ROLE_OPTIONS, required=True),
+                "Hạng/Khóa": st.column_config.TextColumn("Hạng/Khóa"),
+                "Cỡ thẻ": st.column_config.SelectboxColumn("Cỡ thẻ", options=SIZE_OPTIONS, required=True),
+            },
+            key=f"combo_editor_{st.session_state['combo_uploader_key']}"
+        )
+    with c_u2:
+        combo_uploads = st.file_uploader(
+            "Tải ảnh / ZIP (Học viên + Giáo viên)",
+            type=["jpg", "jpeg", "png", "webp", "zip"],
+            accept_multiple_files=True,
+            key=f"combo_imgs_{st.session_state['combo_uploader_key']}"
+        )
+
+    cb_exact, cb_no_accent = parse_uploaded_images(combo_uploads)
+    if combo_uploads:
+        st.info(f"📸 Đã nạp **{len(cb_exact)}** ảnh.")
+
+    combo_cards = []
+    if edited_combo is not None and not edited_combo.empty:
+        for _, r in edited_combo.iterrows():
+            c_name = str(r.get("Họ và tên") or "").strip().upper()
+            if not c_name:
+                continue
+            r_val = str(r.get("Đối tượng") or "HỌC VIÊN").strip().upper()
+            default_c = "B2" if r_val == "GIÁO VIÊN" else "CE-16"
+            c_course = clean_course_label(r.get("Hạng/Khóa") or default_c, default_c)
+            c_size = str(r.get("Cỡ thẻ") or "Lớn (túi 100mm)")
+            role_title = "GIÁO VIÊN DẠY LÁI XE" if r_val == "GIÁO VIÊN" else "HỌC VIÊN TẬP LÁI XE"
+            rank_prefix = "DẠY LÁI XE HẠNG:" if r_val == "GIÁO VIÊN" else "TẬP LÁI XE HẠNG:"
+
+            norm_c = normalize_name(c_name)
+            matched_entry = cb_exact.get(norm_c) or cb_no_accent.get(remove_accents(norm_c))
+            if matched_entry:
+                raw_filename, raw_bytes = matched_entry
+                cropped_bytes, mode_label = cached_crop_image(
+                    raw_bytes, 584, 876,
+                    auto_trim, face_center, smart_straight_only, trim_border, face_scale, 0.0
+                )
+                combo_cards.append({
+                    "name": c_name, "role": r_val, "role_title": role_title, "rank_prefix": rank_prefix,
+                    "course": c_course, "size": c_size, "file": raw_filename,
+                    "image_bytes": cropped_bytes, "mode": mode_label, "status": "✅ Đã ghép"
+                })
+            elif not combo_only_matched:
+                combo_cards.append({
+                    "name": c_name, "role": r_val, "role_title": role_title, "rank_prefix": rank_prefix,
+                    "course": c_course, "size": c_size, "file": "—",
+                    "image_bytes": None, "mode": "—", "status": "⚠️ Thiếu ảnh"
+                })
+
+    large_cards_out, small_cards_out = [], []
+    for c in combo_cards:
+        if combo_export_mode == "Xuất tất cả cỡ LỚN":
+            large_cards_out.append(c)
+        elif combo_export_mode == "Xuất tất cả cỡ NHỎ":
+            small_cards_out.append(c)
+        elif combo_export_mode == "Nhân đôi: Mỗi người 1 LỚN + 1 NHỎ":
+            large_cards_out.append(c)
+            small_cards_out.append(c)
+        else:
+            if c["size"].startswith("Lớn"):
+                large_cards_out.append(c)
+            else:
+                small_cards_out.append(c)
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Tổng danh sách", len(combo_cards))
+    k2.metric("Số thẻ LỚN sẽ in", len(large_cards_out))
+    k3.metric("Số thẻ NHỎ sẽ in", len(small_cards_out))
+
+    if combo_cards:
+        cb_out_name = "THE_IN_CHUNG_2_CO_LON_NHO.docx"
+        if st.button("🛠️ TẠO FILE WORD IN CHUNG 2 CỠ (.DOCX)", type="primary", use_container_width=True, key="btn_combo_docx"):
+            with st.spinner("Đang dựng file Word 2 cỡ thẻ Lớn & Nhỏ..."):
+                st.session_state["combo_docx_bytes"] = build_combo_cards_docx(
+                    large_cards_out, small_cards_out, large_params, small_params, page_break_between=combo_page_break
+                )
+                st.session_state["combo_docx_name"] = cb_out_name
+            st.success("✅ Đã tạo xong file Word! Bấm nút tải xuống bên dưới.")
+
+        if st.session_state.get("combo_docx_bytes"):
+            st.download_button(
+                label="📥 TẢI FILE WORD IN CHUNG 2 CỠ (.DOCX)",
+                data=st.session_state["combo_docx_bytes"],
+                file_name=st.session_state.get("combo_docx_name", cb_out_name),
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                use_container_width=True,
+                key="dl_combo_docx"
+            )
